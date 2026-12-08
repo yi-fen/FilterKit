@@ -115,6 +115,17 @@ public struct DescriptorRelativePluginPairWorker: ConstrainedPluginPairWorker {
         }
     }
 
+    private static func printDiagnostic(_ message: String) {
+        print(message)
+        message.withCString { fputs($0, stderr) }
+        "\n".withCString { fputs($0, stderr) }
+    }
+
+    private static func logOpenFailure(component: String, errno: Int32) {
+        let detail = "errno=\(errno) \(String(cString: strerror(errno))) component=\(component)"
+        printDiagnostic("[FilterKitWorker] cannotOpenPath \(detail)")
+    }
+
     private static func realPath(_ absolutePath: String) -> String {
         // Use POSIX realpath() rather than Foundation resolvingSymlinksInPath: the latter
         // falls back to a text-only lstat walk once any component cannot be resolved, which
@@ -134,8 +145,12 @@ public struct DescriptorRelativePluginPairWorker: ConstrainedPluginPairWorker {
 
     private func openDirectoryTree(_ absolutePath: String) throws -> Int32 {
         guard absolutePath.hasPrefix("/"), !absolutePath.contains("..") else { throw DescriptorRelativeWorkerError.invalidRequest }
+        printDiagnostic("[FilterKitWorker] openDirectoryTree path=\(absolutePath)")
         let fd = open("/", O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
-        guard fd >= 0 else { throw DescriptorRelativeWorkerError.cannotOpenPath }
+        guard fd >= 0 else {
+            logOpenFailure(component: "/", errno: errno)
+            throw DescriptorRelativeWorkerError.cannotOpenPath
+        }
         return try descend(fd: fd, components: absolutePath.split(separator: "/").map(String.init))
     }
 
@@ -144,7 +159,10 @@ public struct DescriptorRelativePluginPairWorker: ConstrainedPluginPairWorker {
         let relative = directoryPath == rootPath ? "" : String(directoryPath.dropFirst(prefix.count))
         guard directoryPath == rootPath || directoryPath.hasPrefix(prefix) else { throw DescriptorRelativeWorkerError.invalidRequest }
         let duplicate = dup(rootFD)
-        guard duplicate >= 0 else { throw DescriptorRelativeWorkerError.cannotOpenPath }
+        guard duplicate >= 0 else {
+            logOpenFailure(component: "(dup rootFD)", errno: errno)
+            throw DescriptorRelativeWorkerError.cannotOpenPath
+        }
         return try descend(fd: duplicate, components: relative.isEmpty ? [] : relative.split(separator: "/").map(String.init))
     }
 
@@ -152,7 +170,10 @@ public struct DescriptorRelativePluginPairWorker: ConstrainedPluginPairWorker {
         var current = initialFD
         for component in components {
             let next = component.withCString { openat(current, $0, O_RDONLY | O_DIRECTORY | O_NOFOLLOW) }
-            guard next >= 0 else { _ = close(current); throw DescriptorRelativeWorkerError.cannotOpenPath }
+            guard next >= 0 else {
+                logOpenFailure(component: component, errno: errno)
+                _ = close(current); throw DescriptorRelativeWorkerError.cannotOpenPath
+            }
             _ = close(current)
             current = next
         }
@@ -168,7 +189,10 @@ public struct DescriptorRelativePluginPairWorker: ConstrainedPluginPairWorker {
         let parentPath = "/" + components.dropLast().joined(separator: "/")
         let parentFD = try openDirectoryTree(parentPath)
         let fd = basename.withCString { openat(parentFD, $0, O_RDONLY | O_NOFOLLOW) }
-        guard fd >= 0 else { _ = close(parentFD); throw DescriptorRelativeWorkerError.cannotOpenPath }
+        guard fd >= 0 else {
+            logOpenFailure(component: basename, errno: errno)
+            _ = close(parentFD); throw DescriptorRelativeWorkerError.cannotOpenPath
+        }
         var info = stat()
         guard fstat(fd, &info) == 0, (info.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG) else {
             _ = close(fd); _ = close(parentFD); throw DescriptorRelativeWorkerError.stagedFileNotRegular
