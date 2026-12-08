@@ -90,7 +90,11 @@ final class DescriptorRelativePluginPairWorkerTests: XCTestCase {
             destinationDirectory: root.appendingPathComponent("inject").path)
         let worker = DescriptorRelativePluginPairWorker(deploymentRoot: root, ownershipProvider: AlwaysUnownedProvider(), requestAuthorizer: AllowAuthorizedRequest())
         do { _ = try await worker.perform(request); XCTFail("must reject symlink component") }
-        catch { XCTAssertEqual(error as? DescriptorRelativeWorkerError, .cannotOpenPath) }
+        catch {
+            guard let error = error as? DescriptorRelativeWorkerError, case .cannotOpenPath = error else {
+                XCTFail("must reject symlink component"); return
+            }
+        }
     }
 
 
