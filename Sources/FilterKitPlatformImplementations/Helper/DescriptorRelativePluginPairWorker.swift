@@ -137,18 +137,18 @@ public struct DescriptorRelativePluginPairWorker: ConstrainedPluginPairWorker {
         }
     }
 
-    private static func printDiagnostic(_ message: String) {
+    private func printDiagnostic(_ message: String) {
         print(message)
-        message.withCString { fputs($0, stderr) }
-        "\n".withCString { fputs($0, stderr) }
+        _ = message.withCString { fputs($0, stderr) }
+        _ = "\n".withCString { fputs($0, stderr) }
     }
 
-    private static func makeFailure(stage: String, component: String, fd: Int32, path: String, code: Int32) -> WorkerOpenFailure {
+    private func makeFailure(stage: String, component: String, fd: Int32, path: String, code: Int32) -> WorkerOpenFailure {
         WorkerOpenFailure(stage: stage, component: component, directoryFD: fd, logicalPath: path,
                           errno: code, uid: Int32(getuid()), gid: Int32(getgid()))
     }
 
-    private static func openFailed(_ failure: WorkerOpenFailure) -> DescriptorRelativeWorkerError {
+    private func openFailed(_ failure: WorkerOpenFailure) -> DescriptorRelativeWorkerError {
         printDiagnostic("[FilterKitWorker] cannotOpenPath \(failure.describe())")
         return .cannotOpenPath(failure)
     }
@@ -158,7 +158,7 @@ public struct DescriptorRelativePluginPairWorker: ConstrainedPluginPairWorker {
         printDiagnostic("[FilterKitWorker] openDirectoryTree stage=\(stage) path=\(absolutePath)")
         let fd = open("/", O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
         guard fd >= 0 else {
-            throw Self.openFailed(Self.makeFailure(stage: stage, component: "/", fd: -1, path: absolutePath, code: errno))
+            throw openFailed(makeFailure(stage: stage, component: "/", fd: -1, path: absolutePath, code: errno))
         }
         return try descend(fd: fd, stage: stage, basePath: absolutePath,
                            components: absolutePath.split(separator: "/").map(String.init))
@@ -170,7 +170,7 @@ public struct DescriptorRelativePluginPairWorker: ConstrainedPluginPairWorker {
         guard directoryPath == rootPath || directoryPath.hasPrefix(prefix) else { throw DescriptorRelativeWorkerError.invalidRequest }
         let duplicate = dup(rootFD)
         guard duplicate >= 0 else {
-            throw Self.openFailed(Self.makeFailure(stage: "destinationDirectory", component: "(dup rootFD)",
+            throw openFailed(makeFailure(stage: "destinationDirectory", component: "(dup rootFD)",
                                                     fd: rootFD, path: directoryPath, code: errno))
         }
         return try descend(fd: duplicate, stage: "destinationDirectory", basePath: directoryPath,
@@ -183,7 +183,7 @@ public struct DescriptorRelativePluginPairWorker: ConstrainedPluginPairWorker {
             let next = component.withCString { openat(current, $0, O_RDONLY | O_DIRECTORY | O_NOFOLLOW) }
             guard next >= 0 else {
                 _ = close(current)
-                throw Self.openFailed(Self.makeFailure(stage: stage, component: component, fd: current,
+                throw openFailed(makeFailure(stage: stage, component: component, fd: current,
                                                        path: basePath, code: errno))
             }
             _ = close(current)
@@ -203,7 +203,7 @@ public struct DescriptorRelativePluginPairWorker: ConstrainedPluginPairWorker {
         let fd = basename.withCString { openat(parentFD, $0, O_RDONLY | O_NOFOLLOW) }
         guard fd >= 0 else {
             _ = close(parentFD)
-            throw Self.openFailed(Self.makeFailure(stage: "stagedFile", component: basename, fd: parentFD,
+            throw openFailed(makeFailure(stage: "stagedFile", component: basename, fd: parentFD,
                                                    path: absolutePath, code: errno))
         }
         var info = stat()
