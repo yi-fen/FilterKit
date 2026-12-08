@@ -72,7 +72,10 @@ public struct DescriptorRelativePluginPairWorker: ConstrainedPluginPairWorker {
             throw DescriptorRelativeWorkerError.invalidRequest
         }
 
-        let rootFD = try openDirectoryTree(configuredDeploymentRoot, stage: "rootDirectory")
+        let rootFD = try openRootDirectory(configuredDeploymentRoot, stage: "rootDirectory")
+        if let rootInfo = fstatIdentity(rootFD) {
+            printDiagnostic("[FilterKitWorker] rootAnchored dev=\(rootInfo.st_dev) ino=\(rootInfo.st_ino)")
+        }
         defer { _ = close(rootFD) }
         let destinationFD = try openDirectoryBeneath(rootFD: rootFD, rootPath: configuredDeploymentRoot,
                                                      directoryPath: request.destinationDirectory)
@@ -153,15 +156,34 @@ public struct DescriptorRelativePluginPairWorker: ConstrainedPluginPairWorker {
         return .cannotOpenPath(failure)
     }
 
-    private func openDirectoryTree(_ absolutePath: String, stage: String) throws -> Int32 {
+    // Route C: the trusted deployment root (and the staged-file parent, which is a sibling
+    // outside the root subtree) is opened once, after authorization, by an absolute path
+    // that may follow system layout links such as /var -> /private/var. Below this anchored
+    // FD, every component is still opened relative with openat(O_NOFOLLOW).
+    private func openRootDirectory(_ absolutePath: String, stage: String) throws -> Int32 {
         guard absolutePath.hasPrefix("/"), !absolutePath.contains("..") else { throw DescriptorRelativeWorkerError.invalidRequest }
-        printDiagnostic("[FilterKitWorker] openDirectoryTree stage=\(stage) path=\(absolutePath)")
-        let fd = open("/", O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+        printDiagnostic("[FilterKitWorker] openRootDirectory stage=\(stage) path=\(absolutePath)")
+        let fd = open(absolutePath, O_RDONLY | O_DIRECTORY)
         guard fd >= 0 else {
-            throw openFailed(makeFailure(stage: stage, component: "/", fd: -1, path: absolutePath, code: errno))
+            throw openFailed(makeFailure(stage: stage, component: Self.basename(absolutePath), fd: -1,
+                                          path: absolutePath, code: errno))
         }
-        return try descend(fd: fd, stage: stage, basePath: absolutePath,
-                           components: absolutePath.split(separator: "/").map(String.init))
+        var info = stat()
+        guard fstat(fd, &info) == 0, (info.st_mode & mode_t(S_IFMT)) == mode_t(S_IFDIR) else {
+            _ = close(fd)
+            throw openFailed(makeFailure(stage: stage, component: Self.basename(absolutePath), fd: -1,
+                                          path: absolutePath, code: ENOTDIR))
+        }
+        return fd
+    }
+
+    private static func basename(_ path: String) -> String {
+        (path as NSString).lastPathComponent
+    }
+
+    private func fstatIdentity(_ fd: Int32) -> stat? {
+        var info = stat()
+        return fstat(fd, &info) == 0 ? info : nil
     }
 
     private func openDirectoryBeneath(rootFD: Int32, rootPath: String, directoryPath: String) throws -> Int32 {
@@ -199,7 +221,7 @@ public struct DescriptorRelativePluginPairWorker: ConstrainedPluginPairWorker {
         let components = absolutePath.split(separator: "/").map(String.init)
         guard let basename = components.last, !basename.isEmpty else { throw DescriptorRelativeWorkerError.invalidRequest }
         let parentPath = "/" + components.dropLast().joined(separator: "/")
-        let parentFD = try openDirectoryTree(parentPath, stage: "stagedFileParent")
+        let parentFD = try openRootDirectory(parentPath, stage: "stagedFileParent")
         let fd = basename.withCString { openat(parentFD, $0, O_RDONLY | O_NOFOLLOW) }
         guard fd >= 0 else {
             _ = close(parentFD)
