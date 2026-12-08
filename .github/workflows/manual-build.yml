@@ -74,7 +74,7 @@ jobs:
           set -euo pipefail
           APP="build/Derived/Build/Products/Release-iphoneos/FilterKit.app"
           test -d "$APP"
-          ./Scripts/sign-app.sh "$APP"
+          bash Scripts/sign-app.sh "$APP"
           ldid -e "$APP/FilterKit" || true
 
       - name: Package DEB for selected environment
