@@ -31,7 +31,7 @@ public struct DescriptorRelativePluginPairWorker: ConstrainedPluginPairWorker {
     public init(deploymentRoot: URL,
                 ownershipProvider: any DpkgFileOwnershipProviding,
                 requestAuthorizer: any PluginPairWorkerRequestAuthorizing) {
-        self.configuredDeploymentRoot = deploymentRoot.standardizedFileURL.path
+        self.configuredDeploymentRoot = Self.realPath(deploymentRoot.path)
         self.ownershipProvider = ownershipProvider
         self.requestAuthorizer = requestAuthorizer
     }
@@ -39,21 +39,28 @@ public struct DescriptorRelativePluginPairWorker: ConstrainedPluginPairWorker {
     public func perform(_ request: PluginPairWorkerRequest) async throws -> String {
         try validator.validate(request)
         guard await requestAuthorizer.authorize(request) else { throw DescriptorRelativeWorkerError.unauthorized }
-        guard request.deploymentRoot == configuredDeploymentRoot else {
+        // Resolve static layout symlinks (e.g. Darwin /var -> /private/var) before the
+        // descriptor-relative walk. The internal openat(O_NOFOLLOW) chain still rejects any
+        // component that has been replaced by a symlink between this check and its use.
+        let realRoot = Self.realPath(request.deploymentRoot)
+        let realDestination = Self.realPath(request.destinationDirectory)
+        let realStagedDylib = Self.realPath(request.stagedDylibPath)
+        let realStagedPlist = Self.realPath(request.stagedPlistPath)
+        guard realRoot == configuredDeploymentRoot else {
             throw DescriptorRelativeWorkerError.invalidRequest
         }
 
         let rootFD = try openDirectoryTree(configuredDeploymentRoot)
         defer { _ = close(rootFD) }
         let destinationFD = try openDirectoryBeneath(rootFD: rootFD, rootPath: configuredDeploymentRoot,
-                                                     directoryPath: request.destinationDirectory)
+                                                     directoryPath: realDestination)
         defer { _ = close(destinationFD) }
-        let dylib = try openRegularFile(request.stagedDylibPath)
+        let dylib = try openRegularFile(realStagedDylib)
         defer { _ = close(dylib.fd); _ = close(dylib.parentFD) }
-        let plist = try openRegularFile(request.stagedPlistPath)
+        let plist = try openRegularFile(realStagedPlist)
         defer { _ = close(plist.fd); _ = close(plist.parentFD) }
-        let dylibDestination = request.destinationDirectory + "/" + request.dylibFilename
-        let plistDestination = request.destinationDirectory + "/" + request.plistFilename
+        let dylibDestination = realDestination + "/" + request.dylibFilename
+        let plistDestination = realDestination + "/" + request.plistFilename
 
         switch request.operation {
         case .handshake:
@@ -106,6 +113,10 @@ public struct DescriptorRelativePluginPairWorker: ConstrainedPluginPairWorker {
             guard fsync(destinationFD) == 0 else { throw DescriptorRelativeWorkerError.rollbackRefused }
             return "rolledBack"
         }
+    }
+
+    private static func realPath(_ absolutePath: String) -> String {
+        URL(fileURLWithPath: absolutePath).resolvingSymlinksInPath().standardizedFileURL.path
     }
 
     private func openDirectoryTree(_ absolutePath: String) throws -> Int32 {
