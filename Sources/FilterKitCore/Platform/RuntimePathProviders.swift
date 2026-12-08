@@ -44,7 +44,10 @@ public struct LibJailbreakPathProvider: JailbreakPathProviding {
 public struct FilesystemProbePathProvider: JailbreakPathProviding {
     public let source: PathResolutionSource = .filesystemProbe
     private let candidateRoots: [String]
-    private let fileManager: FileManager
+    // FileManager is not Sendable, but this provider only performs read-only existence
+    // probes through it and does not mutate shared state; the injected manager defaults to
+    // the thread-safe shared instance. Mark the held reference explicitly unsafe-isolated.
+    private nonisolated(unsafe) let fileManager: FileManager
 
     public init(candidateRoots: [String], fileManager: FileManager = .default) {
         self.candidateRoots = candidateRoots
