@@ -10,13 +10,42 @@ public enum DescriptorRelativeWorkerError: Error, Sendable, Equatable {
     case invalidRequest
     case unauthorized
     case packageOwnedDestination
-    case cannotOpenPath
+    case cannotOpenPath(WorkerOpenFailure)
     case stagedFileNotRegular
     case destinationExists
     case publishFailed
     case pairMismatch
     case rollbackRefused
     case unsupportedOperation
+}
+
+/// Diagnostic carried when a descriptor-relative openat/open/dup fails. The raw errno,
+/// failing component, stage, parent FD, logical path and process identity are preserved
+/// instead of collapsing every open failure into an indistinguishable `cannotOpenPath`.
+public struct WorkerOpenFailure: Sendable, Equatable {
+    public let stage: String
+    public let component: String
+    public let directoryFD: Int32
+    public let logicalPath: String
+    public let errno: Int32
+    public let uid: Int32
+    public let gid: Int32
+
+    public var category: String {
+        switch errno {
+        case ENOENT: return "notFound"
+        case ENOTDIR: return "notDirectory"
+        case EACCES, EPERM: return "permissionDenied"
+        case ELOOP: return "symlinkRejected"
+        case EINVAL: return "invalidArgument"
+        default: return "unknown"
+        }
+    }
+
+    public func describe() -> String {
+        "stage=\(stage) category=\(category) errno=\(errno) \(String(cString: strerror(errno))) " +
+        "component=\(component) fd=\(directoryFD) path=\(logicalPath) uid=\(uid) gid=\(gid)"
+    }
 }
 
 /// Executes only the four fixed pair operations. All path traversal is descriptor-relative
@@ -31,7 +60,7 @@ public struct DescriptorRelativePluginPairWorker: ConstrainedPluginPairWorker {
     public init(deploymentRoot: URL,
                 ownershipProvider: any DpkgFileOwnershipProviding,
                 requestAuthorizer: any PluginPairWorkerRequestAuthorizing) {
-        self.configuredDeploymentRoot = Self.realPath(deploymentRoot.path)
+        self.configuredDeploymentRoot = deploymentRoot.standardizedFileURL.path
         self.ownershipProvider = ownershipProvider
         self.requestAuthorizer = requestAuthorizer
     }
@@ -39,28 +68,21 @@ public struct DescriptorRelativePluginPairWorker: ConstrainedPluginPairWorker {
     public func perform(_ request: PluginPairWorkerRequest) async throws -> String {
         try validator.validate(request)
         guard await requestAuthorizer.authorize(request) else { throw DescriptorRelativeWorkerError.unauthorized }
-        // Resolve static layout symlinks (e.g. Darwin /var -> /private/var) before the
-        // descriptor-relative walk. The internal openat(O_NOFOLLOW) chain still rejects any
-        // component that has been replaced by a symlink between this check and its use.
-        let realRoot = Self.realPath(request.deploymentRoot)
-        let realDestination = Self.realPath(request.destinationDirectory)
-        let realStagedDylib = Self.realPath(request.stagedDylibPath)
-        let realStagedPlist = Self.realPath(request.stagedPlistPath)
-        guard realRoot == configuredDeploymentRoot else {
+        guard request.deploymentRoot == configuredDeploymentRoot else {
             throw DescriptorRelativeWorkerError.invalidRequest
         }
 
-        let rootFD = try openDirectoryTree(configuredDeploymentRoot)
+        let rootFD = try openDirectoryTree(configuredDeploymentRoot, stage: "rootDirectory")
         defer { _ = close(rootFD) }
         let destinationFD = try openDirectoryBeneath(rootFD: rootFD, rootPath: configuredDeploymentRoot,
-                                                     directoryPath: realDestination)
+                                                     directoryPath: request.destinationDirectory)
         defer { _ = close(destinationFD) }
-        let dylib = try openRegularFile(realStagedDylib)
+        let dylib = try openRegularFile(request.stagedDylibPath)
         defer { _ = close(dylib.fd); _ = close(dylib.parentFD) }
-        let plist = try openRegularFile(realStagedPlist)
+        let plist = try openRegularFile(request.stagedPlistPath)
         defer { _ = close(plist.fd); _ = close(plist.parentFD) }
-        let dylibDestination = realDestination + "/" + request.dylibFilename
-        let plistDestination = realDestination + "/" + request.plistFilename
+        let dylibDestination = request.destinationDirectory + "/" + request.dylibFilename
+        let plistDestination = request.destinationDirectory + "/" + request.plistFilename
 
         switch request.operation {
         case .handshake:
@@ -121,37 +143,25 @@ public struct DescriptorRelativePluginPairWorker: ConstrainedPluginPairWorker {
         "\n".withCString { fputs($0, stderr) }
     }
 
-    private static func logOpenFailure(component: String, errno: Int32) {
-        let detail = "errno=\(errno) \(String(cString: strerror(errno))) component=\(component)"
-        printDiagnostic("[FilterKitWorker] cannotOpenPath \(detail)")
+    private static func makeFailure(stage: String, component: String, fd: Int32, path: String, code: Int32) -> WorkerOpenFailure {
+        WorkerOpenFailure(stage: stage, component: component, directoryFD: fd, logicalPath: path,
+                          errno: code, uid: Int32(getuid()), gid: Int32(getgid()))
     }
 
-    private static func realPath(_ absolutePath: String) -> String {
-        // Use POSIX realpath() rather than Foundation resolvingSymlinksInPath: the latter
-        // falls back to a text-only lstat walk once any component cannot be resolved, which
-        // can leave a Darwin layout link such as /var -> /private/var in the resulting path.
-        // realpath() walks every existing component with readlink and returns the canonical
-        // absolute path. A missing/absent path falls back to standardized form.
-        let resolved: String? = absolutePath.withCString { cPath in
-            var buffer = [CChar](repeating: 0, count: Int(PATH_MAX) + 1)
-            guard let result = realpath(cPath, &buffer) else { return nil }
-            return String(cString: result)
-        }
-        guard let resolved = resolved else {
-            return URL(fileURLWithPath: absolutePath).standardizedFileURL.path
-        }
-        return URL(fileURLWithPath: resolved).standardizedFileURL.path
+    private static func openFailed(_ failure: WorkerOpenFailure) -> DescriptorRelativeWorkerError {
+        printDiagnostic("[FilterKitWorker] cannotOpenPath \(failure.describe())")
+        return .cannotOpenPath(failure)
     }
 
-    private func openDirectoryTree(_ absolutePath: String) throws -> Int32 {
+    private func openDirectoryTree(_ absolutePath: String, stage: String) throws -> Int32 {
         guard absolutePath.hasPrefix("/"), !absolutePath.contains("..") else { throw DescriptorRelativeWorkerError.invalidRequest }
-        printDiagnostic("[FilterKitWorker] openDirectoryTree path=\(absolutePath)")
+        printDiagnostic("[FilterKitWorker] openDirectoryTree stage=\(stage) path=\(absolutePath)")
         let fd = open("/", O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
         guard fd >= 0 else {
-            logOpenFailure(component: "/", errno: errno)
-            throw DescriptorRelativeWorkerError.cannotOpenPath
+            throw Self.openFailed(Self.makeFailure(stage: stage, component: "/", fd: -1, path: absolutePath, code: errno))
         }
-        return try descend(fd: fd, components: absolutePath.split(separator: "/").map(String.init))
+        return try descend(fd: fd, stage: stage, basePath: absolutePath,
+                           components: absolutePath.split(separator: "/").map(String.init))
     }
 
     private func openDirectoryBeneath(rootFD: Int32, rootPath: String, directoryPath: String) throws -> Int32 {
@@ -160,19 +170,21 @@ public struct DescriptorRelativePluginPairWorker: ConstrainedPluginPairWorker {
         guard directoryPath == rootPath || directoryPath.hasPrefix(prefix) else { throw DescriptorRelativeWorkerError.invalidRequest }
         let duplicate = dup(rootFD)
         guard duplicate >= 0 else {
-            logOpenFailure(component: "(dup rootFD)", errno: errno)
-            throw DescriptorRelativeWorkerError.cannotOpenPath
+            throw Self.openFailed(Self.makeFailure(stage: "destinationDirectory", component: "(dup rootFD)",
+                                                    fd: rootFD, path: directoryPath, code: errno))
         }
-        return try descend(fd: duplicate, components: relative.isEmpty ? [] : relative.split(separator: "/").map(String.init))
+        return try descend(fd: duplicate, stage: "destinationDirectory", basePath: directoryPath,
+                           components: relative.isEmpty ? [] : relative.split(separator: "/").map(String.init))
     }
 
-    private func descend(fd initialFD: Int32, components: [String]) throws -> Int32 {
+    private func descend(fd initialFD: Int32, stage: String, basePath: String, components: [String]) throws -> Int32 {
         var current = initialFD
         for component in components {
             let next = component.withCString { openat(current, $0, O_RDONLY | O_DIRECTORY | O_NOFOLLOW) }
             guard next >= 0 else {
-                logOpenFailure(component: component, errno: errno)
-                _ = close(current); throw DescriptorRelativeWorkerError.cannotOpenPath
+                _ = close(current)
+                throw Self.openFailed(Self.makeFailure(stage: stage, component: component, fd: current,
+                                                       path: basePath, code: errno))
             }
             _ = close(current)
             current = next
@@ -187,11 +199,12 @@ public struct DescriptorRelativePluginPairWorker: ConstrainedPluginPairWorker {
         let components = absolutePath.split(separator: "/").map(String.init)
         guard let basename = components.last, !basename.isEmpty else { throw DescriptorRelativeWorkerError.invalidRequest }
         let parentPath = "/" + components.dropLast().joined(separator: "/")
-        let parentFD = try openDirectoryTree(parentPath)
+        let parentFD = try openDirectoryTree(parentPath, stage: "stagedFileParent")
         let fd = basename.withCString { openat(parentFD, $0, O_RDONLY | O_NOFOLLOW) }
         guard fd >= 0 else {
-            logOpenFailure(component: basename, errno: errno)
-            _ = close(parentFD); throw DescriptorRelativeWorkerError.cannotOpenPath
+            _ = close(parentFD)
+            throw Self.openFailed(Self.makeFailure(stage: "stagedFile", component: basename, fd: parentFD,
+                                                   path: absolutePath, code: errno))
         }
         var info = stat()
         guard fstat(fd, &info) == 0, (info.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG) else {
