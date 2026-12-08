@@ -20,7 +20,7 @@ let package = Package(
         .target(name: "FilterKitZipSupport", publicHeadersPath: "include", linkerSettings: [.linkedLibrary("z")]),
         .target(name: "FilterKitPlatformAbstraction", dependencies: ["FilterKitCore"]),
         .target(name: "FilterKitPlatformImplementations", dependencies: ["FilterKitCore", "FilterKitPlatformAbstraction", "FilterKitZipSupport", .target(name: "FilterKitApplePrivateBridge", condition: .when(platforms: [.iOS]))]),
-        .target(name: "FilterKitApplePrivateBridge", path: "Sources/FilterKitApplePrivateBridge", publicHeadersPath: "include"),
+        .target(name: "FilterKitApplePrivateBridge", path: "Sources/FilterKitApplePrivateBridge", publicHeadersPath: "include", sources: ["FilterKitApplePrivateBridge.m"]),
         .target(name: "FilterKitApplicationServices", dependencies: ["FilterKitCore", "FilterKitPlatformAbstraction"]),
         .target(name: "FilterKitSharedState", dependencies: ["FilterKitCore", "FilterKitApplicationServices"]),
         .target(name: "FilterKitPresentation", dependencies: ["FilterKitCore", "FilterKitSharedState"]),
