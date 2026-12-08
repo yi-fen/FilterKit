@@ -1,0 +1,101 @@
+name: FilterKit Manual DEB Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      jailbreak_environment:
+        description: Target jailbreak packaging environment
+        required: true
+        type: choice
+        options:
+          - rootless
+          - roothide
+        default: rootless
+
+permissions:
+  contents: read
+
+jobs:
+  build-deb:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    env:
+      JAILBREAK_ENVIRONMENT: ${{ inputs.jailbreak_environment }}
+    steps:
+      - name: Checkout FilterKit
+        uses: actions/checkout@v7
+
+      - name: Select Xcode and install build tools
+        run: |
+          set -euo pipefail
+          xcode-select -p
+          xcodebuild -version
+          brew update
+          brew install xcodegen ldid dpkg
+
+      - name: Install matching Theos distribution
+        run: |
+          set -euo pipefail
+          if [[ "$JAILBREAK_ENVIRONMENT" == "roothide" ]]; then
+            git clone --depth 1 https://github.com/roothide/theos.git "$HOME/theos"
+          else
+            git clone --depth 1 https://github.com/theos/theos.git "$HOME/theos"
+          fi
+          echo "THEOS=$HOME/theos" >> "$GITHUB_ENV"
+          echo "THEOS_PACKAGE_SCHEME=$JAILBREAK_ENVIRONMENT" >> "$GITHUB_ENV"
+          echo "THEOS_DEVICE_IP=127.0.0.1" >> "$GITHUB_ENV"
+          mkdir -p "$HOME/theos/toolchain/linux/iphone"
+          git -C "$HOME/theos" rev-parse HEAD | tee theos-commit.txt
+
+      - name: Resolve Swift package and run tests
+        run: |
+          set -euo pipefail
+          swift package resolve
+          swift test
+
+      - name: Generate iOS project
+        run: xcodegen generate --spec Project.yml
+
+      - name: Build iOS application
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project FilterKit.xcodeproj \
+            -scheme FilterKit \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/Derived \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+
+      - name: Sign app binaries with ldid
+        run: |
+          set -euo pipefail
+          APP="build/Derived/Build/Products/Release-iphoneos/FilterKit.app"
+          test -d "$APP"
+          ./Scripts/sign-app.sh "$APP"
+          ldid -e "$APP/FilterKit" || true
+
+      - name: Package DEB for selected environment
+        run: |
+          set -euo pipefail
+          export THEOS="$HOME/theos"
+          export THEOS_PACKAGE_SCHEME="$JAILBREAK_ENVIRONMENT"
+          mkdir -p layout/Applications
+          rm -rf layout/Applications/FilterKit.app
+          ditto build/Derived/Build/Products/Release-iphoneos/FilterKit.app layout/Applications/FilterKit.app
+          make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME="$JAILBREAK_ENVIRONMENT"
+          mkdir -p artifacts
+          find packages -maxdepth 1 -type f -name '*.deb' -exec cp {} artifacts/ \;
+          test -n "$(find artifacts -maxdepth 1 -type f -name '*.deb' -print -quit)"
+          cp theos-commit.txt artifacts/
+          printf '%s\n' "$JAILBREAK_ENVIRONMENT" > artifacts/build-environment.txt
+
+      - name: Upload DEB artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: FilterKit-${{ inputs.jailbreak_environment }}-deb
+          path: artifacts/*
+          if-no-files-found: error
+          retention-days: 30

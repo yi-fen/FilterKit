@@ -1,0 +1,33 @@
+name: FilterKit
+options:
+  bundleIdPrefix: com.filterkit
+  deploymentTarget:
+    iOS: "15.0"
+  createIntermediateGroups: true
+  developmentLanguage: en
+packages:
+  FilterKit:
+    path: .
+targets:
+  FilterKit:
+    type: application
+    platform: iOS
+    sources:
+      - path: App
+    dependencies:
+      - package: FilterKit
+        product: FilterKitComposition
+      - package: FilterKit
+        product: FilterKitPresentation
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.filterkit.app
+        PRODUCT_NAME: FilterKit
+        INFOPLIST_KEY_CFBundleDisplayName: FilterKit
+        GENERATE_INFOPLIST_FILE: YES
+        SWIFT_VERSION: "6.0"
+        IPHONEOS_DEPLOYMENT_TARGET: "15.0"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        CODE_SIGNING_ALLOWED: NO
+        ENABLE_BITCODE: NO
+        SWIFT_EMIT_LOC_STRINGS: NO

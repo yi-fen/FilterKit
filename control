@@ -1,0 +1,8 @@
+Package: com.filterkit.app
+Name: FilterKit
+Version: 0.0.9
+Architecture: iphoneos-arm64
+Description: FilterKit iOS application and injection workflow.
+Maintainer: FilterKit Project
+Author: FilterKit Project
+Section: Applications
