@@ -11,7 +11,8 @@ public struct ApplicationState: Sendable {
     public internal(set) var includesSystemApplications = false
 
     public var visibleApplications: [ApplicationDescriptor] {
-        ApplicationInventoryQuery.filter(applications, searchText: searchText,
+        ApplicationInventoryQuery.filterPreservingInventoryOrder(
+            applications, searchText: searchText,
             filter: includesSystemApplications ? .includeSystem : .userOnly)
     }
 

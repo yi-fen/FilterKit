@@ -44,6 +44,7 @@ public struct LibJailbreakPathProvider: JailbreakPathProviding {
 public struct FilesystemProbePathProvider: JailbreakPathProviding {
     public let source: PathResolutionSource = .filesystemProbe
     private let candidateRoots: [String]
+    // FileManager conforms to Sendable on the supported Foundation SDKs.
     private let fileManager: FileManager
 
     public init(candidateRoots: [String], fileManager: FileManager = .default) {

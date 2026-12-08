@@ -26,6 +26,36 @@ final class JournaledPluginDeploymentTests: XCTestCase {
         XCTAssertTrue(reopenedUnfinished.isEmpty)
     }
 
+    func testJournalRejectsSymlinkInsteadOfFollowingIt() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let external = root.appendingPathComponent("external.json")
+        try Data("[]".utf8).write(to: external)
+        let journalURL = root.appendingPathComponent("transactions.json")
+        try FileManager.default.createSymbolicLink(at: journalURL, withDestinationURL: external)
+        let journal = FileDeploymentTransactionJournal(fileURL: journalURL)
+        do {
+            _ = try await journal.unfinishedRecords()
+            XCTFail("A symlink journal must be rejected")
+        } catch { }
+    }
+
+    func testJournalRejectsNonDirectoryParentSymlink() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let realDirectory = root.appendingPathComponent("real", isDirectory: true)
+        try FileManager.default.createDirectory(at: realDirectory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let linkedDirectory = root.appendingPathComponent("linked", isDirectory: true)
+        try FileManager.default.createSymbolicLink(at: linkedDirectory, withDestinationURL: realDirectory)
+        let journal = FileDeploymentTransactionJournal(fileURL: linkedDirectory.appendingPathComponent("transactions.json"))
+        do {
+            try await journal.upsert(DeploymentTransactionRecord(pluginIdentifier: "P", targetBundleIdentifier: "com.example.app",
+                sourceDylibPath: "/tmp/P.dylib", destinationDylibPath: "/jb/P.dylib", destinationPlistPath: "/jb/P.plist"))
+            XCTFail("A symlink parent directory must be rejected")
+        } catch { }
+    }
+
     func testDeploymentCommitsOnlyAfterBackendVerification() async throws {
         let journal = InMemoryDeploymentJournal()
         let backend = TestDeploymentBackend()

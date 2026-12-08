@@ -53,7 +53,9 @@ public enum PrivilegeReadinessEvaluator {
 
         switch mechanism {
         case .persona99Spawn:
+            let requiredPersonaEntitlements: Set<String> = ["com.apple.private.persona-mgmt", "com.apple.private.spawn-subsystem-root"]
             let rootChildVerified = evidence.finalSignatureInspected
+                && requiredPersonaEntitlements.isSubset(of: evidence.observedEntitlements)
                 && evidence.personaSpawnAttempted
                 && evidence.personaSpawnExitStatus == 0
                 && evidence.personaChildEffectiveUID == 0

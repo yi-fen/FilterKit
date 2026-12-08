@@ -115,6 +115,21 @@ public struct ApplicationSnapshot: Sendable, Equatable {
 public enum ApplicationInventoryFilter: String, Sendable, CaseIterable { case userOnly, includeSystem }
 
 public enum ApplicationInventoryQuery {
+    /// Filters an already canonical (deduplicated and sorted) inventory without sorting
+    /// it again. The application cache establishes the stable order once per scan.
+    public static func filterPreservingInventoryOrder(
+        _ applications: [ApplicationDescriptor], searchText: String = "",
+        filter: ApplicationInventoryFilter = .userOnly
+    ) -> [ApplicationDescriptor] {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        return applications.filter { application in
+            guard filter == .includeSystem || application.kind != .system else { return false }
+            guard !query.isEmpty else { return true }
+            return application.displayName.localizedStandardContains(query)
+                || application.bundleIdentifier.localizedStandardContains(query)
+        }
+    }
+
     public static func filter(_ applications: [ApplicationDescriptor], searchText: String = "",
                               filter: ApplicationInventoryFilter = .userOnly) -> [ApplicationDescriptor] {
         let visible = applications.filter { filter == .includeSystem || $0.kind != .system }

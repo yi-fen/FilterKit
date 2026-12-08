@@ -15,9 +15,19 @@ public final class ApplicationsViewModel: ObservableObject {
     @Published public private(set) var importBatchInspection: PluginImportBatchInspection?
     @Published public private(set) var importStatus: String?
     @Published public private(set) var isImporting = false
-    @Published public var searchText = "" { didSet { Task { await store.setApplicationSearchText(searchText); await publishState() } } }
-    @Published public var includesSystemApplications = false { didSet { Task { await store.setIncludesSystemApplications(includesSystemApplications); await publishState() } } }
+    // Search and visibility are presentation-only filters. Keep them local so each
+    // keystroke never round-trips through the shared actor or republishes inventory.
+    @Published public var searchText = ""
+    @Published public var includesSystemApplications = false
     private let store: FilterKitStore
+
+    public var visibleApplications: [ApplicationDescriptor] {
+        ApplicationInventoryQuery.filterPreservingInventoryOrder(
+            applications,
+            searchText: searchText,
+            filter: includesSystemApplications ? .includeSystem : .userOnly
+        )
+    }
 
     public init(store: FilterKitStore) { self.store = store }
 
@@ -47,18 +57,40 @@ public final class ApplicationsViewModel: ObservableObject {
         isImporting = false
     }
 
+    /// Selection, inspection and deployment are one user operation. Keep security-scoped
+    /// access alive until deployment has consumed the selected source files.
     public func inspectPluginFiles(_ urls: [URL], for app: ApplicationDescriptor) async {
-        isImporting = true; importStatus = nil; importInspection = nil; importBatchInspection = nil
+        guard !urls.isEmpty else { return }
+        isImporting = true
+        importStatus = "Preparing plugin(s)…"
+        importInspection = nil
+        importBatchInspection = nil
         var accessed: [URL] = []
+        defer {
+            for url in accessed { url.stopAccessingSecurityScopedResource() }
+            isImporting = false
+        }
         do {
             for url in urls where url.startAccessingSecurityScopedResource() { accessed.append(url) }
-            importBatchInspection = try await store.inspectPluginImportBatch(fileURLs: urls, targetBundleIdentifier: app.bundleIdentifier)
-            importStatus = "Ready: \(importBatchInspection?.inspections.count ?? 0) plugin(s)."
+            let batch = try await store.inspectPluginImportBatch(
+                fileURLs: urls, targetBundleIdentifier: app.bundleIdentifier)
+            importBatchInspection = batch
+            importStatus = "Deploying \(batch.inspections.count) plugin(s)…"
+            let result = await store.executePluginImportBatch(batch)
+            switch result.status {
+            case .succeeded:
+                importStatus = "Success: \(result.succeededCount) plugin(s)."
+            case .partiallySucceeded:
+                importStatus = "Partially succeeded: \(result.succeededCount) succeeded, \(result.failedCount) failed."
+            case .failed:
+                importStatus = "Failed: \(result.failedCount) plugin(s)."
+            }
+            importBatchInspection = nil
         } catch {
-            importStatus = "Import failed."
+            // Keep the visible message concise; detailed errors belong in diagnostics.
+            importStatus = "Failed: plugin import could not be completed."
+            importBatchInspection = nil
         }
-        for url in accessed { url.stopAccessingSecurityScopedResource() }
-        isImporting = false
     }
 
     public func executePluginImportBatch(for app: ApplicationDescriptor) async {
@@ -84,9 +116,8 @@ public final class ApplicationsViewModel: ObservableObject {
         isImporting = false
     }
 
-    private func publishState() async { publish(await store.currentApplicationState()) }
     private func publish(_ state: ApplicationState) {
-        applications = state.visibleApplications
+        applications = state.applications
         errorMessage = state.lastError
         isLoading = state.isLoading
         if let diagnostics = state.scanDiagnostics {
@@ -110,7 +141,7 @@ public struct ApplicationsView: View {
                     VStack(spacing: 8) { Image(systemName: "square.grid.2x2").font(.largeTitle); Text("No applications").font(.headline); Text("No matching applications were found.").font(.caption).foregroundStyle(.secondary) }.multilineTextAlignment(.center).padding()
                 } else {
                     VStack(spacing: 0) {
-                        List(model.applications) { app in
+                        List(model.visibleApplications) { app in
                             NavigationLink(destination: ApplicationDetailView(application: app, model: model)) {
                                 HStack(spacing: 12) {
                                     ApplicationIconTile(application: app, model: model)
@@ -190,16 +221,6 @@ private struct ApplicationDetailView: View {
 
     var body: some View {
         List {
-            Section("Plugin Injection") {
-                Button { showingPluginPicker = true } label: { Label("Select plugin file", systemImage: "plus.circle") }
-                    .disabled(model.isImporting)
-                if model.isImporting { ProgressView("Inspecting plugin…") }
-                if model.importBatchInspection != nil {
-                    Button("Inject / Install") { Task { await model.executePluginImportBatch(for: application) } }
-                        .disabled(model.isImporting)
-                }
-                if let status = model.importStatus { Text(status).font(.footnote).foregroundStyle(.secondary) }
-            }
             Section("Application") {
                 DetailRow(title: "Name", value: application.displayName)
                 DetailRow(title: "Bundle ID", value: application.bundleIdentifier)
@@ -213,6 +234,27 @@ private struct ApplicationDetailView: View {
             Section("Discovery") { DetailRow(title: "Source", value: application.discoverySource.rawValue) }
         }
         .navigationTitle(application.displayName)
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            VStack(spacing: 8) {
+                if model.isImporting {
+                    HStack(spacing: 8) { ProgressView(); Text(model.importStatus ?? "Processing…").font(.footnote) }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                } else if let status = model.importStatus {
+                    Text(status).font(.footnote).foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                Button { showingPluginPicker = true } label: {
+                    Label("Inject Plugin", systemImage: "square.and.arrow.down")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(model.isImporting)
+            }
+            .padding(.horizontal)
+            .padding(.top, 10)
+            .padding(.bottom, 8)
+            .background(.regularMaterial)
+        }
         .fileImporter(isPresented: $showingPluginPicker, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
             switch result {
             case .success(let urls): if !urls.isEmpty { Task { await model.inspectPluginFiles(urls, for: application) } }

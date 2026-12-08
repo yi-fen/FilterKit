@@ -21,4 +21,21 @@ final class ApplicationInventoryQueryTests: XCTestCase {
         XCTAssertTrue(ApplicationInventoryQuery.filter([app]).isEmpty)
         XCTAssertEqual(ApplicationInventoryQuery.filter([app], filter: .includeSystem).count, 1)
     }
+    func testPresentationSearchPreservesCanonicalInventoryOrder() {
+        let first = ApplicationDescriptor(bundleIdentifier: "com.example.z", displayName: "Reader Z", bundleURL: nil)
+        let second = ApplicationDescriptor(bundleIdentifier: "com.example.a", displayName: "Reader A", bundleURL: nil)
+        let system = ApplicationDescriptor(bundleIdentifier: "com.apple.reader", displayName: "Reader System", bundleURL: nil, kind: .system)
+        let result = ApplicationInventoryQuery.filterPreservingInventoryOrder(
+            [first, second, system], searchText: "reader")
+        XCTAssertEqual(result.map(\.bundleIdentifier), [first.bundleIdentifier, second.bundleIdentifier])
+    }
+
+    func testPresentationSearchDoesNotChangeInventoryWhenQueryChanges() {
+        let app = ApplicationDescriptor(bundleIdentifier: "org.example.reader", displayName: "Book Reader", bundleURL: nil)
+        let inventory = [app]
+        XCTAssertEqual(ApplicationInventoryQuery.filterPreservingInventoryOrder(inventory, searchText: "book").count, 1)
+        XCTAssertEqual(ApplicationInventoryQuery.filterPreservingInventoryOrder(inventory, searchText: "missing").count, 0)
+        XCTAssertEqual(inventory.count, 1)
+    }
+
 }

@@ -13,6 +13,7 @@ final class PrivilegeReadinessTests: XCTestCase {
 
     func testPersona99RequiresObservedFinalSignatureAndRootChildCredentials() {
         var evidence = PrivilegeProbeEvidence(finalSignatureInspected: true,
+                                              observedEntitlements: ["com.apple.private.persona-mgmt", "com.apple.private.spawn-subsystem-root"],
                                               personaSpawnAttempted: true,
                                               personaSpawnExitStatus: 0,
                                               personaChildEffectiveUID: 0,
@@ -28,8 +29,24 @@ final class PrivilegeReadinessTests: XCTestCase {
         XCTAssertTrue(result.canPerformFileTransaction)
     }
 
+    func testPersona99RequiresBothFinalSignedPrivateEntitlements() {
+        let evidence = PrivilegeProbeEvidence(finalSignatureInspected: true,
+                                              observedEntitlements: ["com.apple.private.persona-mgmt"],
+                                              personaSpawnAttempted: true,
+                                              personaSpawnExitStatus: 0,
+                                              personaChildEffectiveUID: 0,
+                                              personaChildEffectiveGID: 0,
+                                              deploymentWriteProbePassed: true,
+                                              rollbackProbePassed: true,
+                                              ownershipGuardProbePassed: true)
+        let result = PrivilegeReadinessEvaluator.evaluate(.persona99Spawn, evidence: evidence)
+        XCTAssertFalse(result.canSpawnRootProcess)
+        XCTAssertFalse(result.canPerformFileTransaction)
+    }
+
     func testPersona99NonRootChildIsNotAccepted() {
         let evidence = PrivilegeProbeEvidence(finalSignatureInspected: true,
+                                              observedEntitlements: ["com.apple.private.persona-mgmt", "com.apple.private.spawn-subsystem-root"],
                                               personaSpawnAttempted: true,
                                               personaSpawnExitStatus: 0,
                                               personaChildEffectiveUID: 501,

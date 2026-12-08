@@ -36,7 +36,28 @@ public actor FileDeploymentTransactionJournal: DeploymentTransactionJournal {
             cached = [:]
             return [:]
         }
-        let data = try Data(contentsOf: fileURL, options: [.mappedIfSafe])
+        // Never follow a journal symlink: otherwise an attacker able to replace the path
+        // could make FilterKit parse an unrelated file outside its private data directory.
+        let descriptor = fileURL.path.withCString { open($0, O_RDONLY | O_NOFOLLOW) }
+        guard descriptor >= 0 else { throw JournalError.readFailed }
+        defer { _ = close(descriptor) }
+        var metadata = stat()
+        guard fstat(descriptor, &metadata) == 0,
+              (metadata.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG),
+              metadata.st_size >= 0, metadata.st_size <= Int64(JournalError.maximumSize) else {
+            throw JournalError.invalidJournalFile
+        }
+        var data = Data()
+        data.reserveCapacity(Int(metadata.st_size))
+        var buffer = [UInt8](repeating: 0, count: 64 * 1024)
+        while true {
+            let count = buffer.withUnsafeMutableBytes { raw in read(descriptor, raw.baseAddress, raw.count) }
+            if count == 0 { break }
+            guard count > 0, data.count <= JournalError.maximumSize - count else {
+                throw JournalError.invalidJournalFile
+            }
+            data.append(contentsOf: buffer[0..<count])
+        }
         let decoded = try JSONDecoder().decode([DeploymentTransactionRecord].self, from: data)
         var result: [UUID: DeploymentTransactionRecord] = [:]
         for record in decoded { result[record.id] = record }
@@ -46,8 +67,9 @@ public actor FileDeploymentTransactionJournal: DeploymentTransactionJournal {
 
     private func persist(_ records: [UUID: DeploymentTransactionRecord]) throws {
         let parent = fileURL.deletingLastPathComponent()
-        var isDirectory: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: parent.path, isDirectory: &isDirectory), isDirectory.boolValue else {
+        var parentInfo = stat()
+        guard parent.path.withCString({ lstat($0, &parentInfo) }) == 0,
+              (parentInfo.st_mode & mode_t(S_IFMT)) == mode_t(S_IFDIR) else {
             throw JournalError.parentDirectoryUnavailable
         }
         let ordered = records.values.sorted { $0.createdAt < $1.createdAt }
@@ -80,5 +102,8 @@ public actor FileDeploymentTransactionJournal: DeploymentTransactionJournal {
         if directoryFD >= 0 { _ = fsync(directoryFD); _ = close(directoryFD) }
     }
 
-    private enum JournalError: Error { case parentDirectoryUnavailable, writeFailed, publishFailed }
+    private enum JournalError: Error {
+        static let maximumSize = 4 * 1024 * 1024
+        case parentDirectoryUnavailable, readFailed, invalidJournalFile, writeFailed, publishFailed
+    }
 }

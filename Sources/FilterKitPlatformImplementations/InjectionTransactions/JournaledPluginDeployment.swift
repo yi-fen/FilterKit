@@ -43,6 +43,7 @@ public struct JournaledPluginDeployment: InjectionDeploymentProviding {
             committed.updatedAt = Date()
             committed.detail = "Dylib and plist pair verified."
             try await journal.upsert(committed)
+            await backend.finalize(record: committed)
             return "Transaction \(record.id.uuidString) committed."
         } catch let deploymentError {
             var rollingBack = record
@@ -81,6 +82,7 @@ public struct JournaledPluginDeployment: InjectionDeploymentProviding {
                 try? await journal.upsert(recovery)
                 throw DeploymentTransactionError.rollbackFailed(String(describing: error))
             }
+            await backend.finalize(record: rollingBack)
             throw DeploymentTransactionError.commitFailed(String(describing: deploymentError))
         }
     }
@@ -100,6 +102,7 @@ public struct JournaledPluginDeployment: InjectionDeploymentProviding {
                 record.updatedAt = Date()
                 record.detail = "Recovered by startup rollback."
                 try await journal.upsert(record)
+                await backend.finalize(record: record)
                 outcomes[record.id] = "rolledBack"
             } catch {
                 record.state = .recoveryRequired

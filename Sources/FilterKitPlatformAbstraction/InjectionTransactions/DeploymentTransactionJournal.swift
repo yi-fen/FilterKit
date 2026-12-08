@@ -62,4 +62,10 @@ public protocol PluginPairDeploymentBackend: Sendable {
     func commit(record: DeploymentTransactionRecord) async throws
     func verify(record: DeploymentTransactionRecord) async throws
     func rollback(record: DeploymentTransactionRecord) async throws
+    /// Releases transaction staging only after a terminal Journal state is durable.
+    func finalize(record: DeploymentTransactionRecord) async
+}
+
+public extension PluginPairDeploymentBackend {
+    func finalize(record: DeploymentTransactionRecord) async {}
 }

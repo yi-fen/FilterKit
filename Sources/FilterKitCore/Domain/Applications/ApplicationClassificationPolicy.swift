@@ -4,16 +4,17 @@ import Foundation
 /// prefixes are deliberately not treated as proof that an application is an Apple system app.
 public enum ApplicationClassificationPolicy {
     public static func classify(bundleURL: URL) -> (kind: ApplicationKind, evidence: ApplicationClassificationEvidence) {
-        let standardized = bundleURL.standardizedFileURL.path
-        let resolved = bundleURL.resolvingSymlinksInPath().standardizedFileURL.path
-        let candidates = Set([standardized, resolved])
+        // Match the proven P2-45 fast path: classify from the LaunchServices URL
+        // string only. Resolving symlinks for every installed app adds filesystem
+        // lookups to the hot scan path and is not needed for bundle-root policy.
+        let path = bundleURL.standardizedFileURL.path
 
         let systemRoots = [
             "/System/Applications/",
             "/System/Library/CoreServices/",
             "/System/Library/PrivateFrameworks/"
         ]
-        if candidates.contains(where: { path in systemRoots.contains(where: path.hasPrefix) }) {
+        if systemRoots.contains(where: path.hasPrefix) {
             return (.system, .systemApplicationsDirectory)
         }
 
@@ -26,7 +27,7 @@ public enum ApplicationClassificationPolicy {
             "/var/mobile/Containers/Bundle/Application/",
             "/private/var/mobile/Containers/Bundle/Application/"
         ]
-        if candidates.contains(where: { path in userRoots.contains(where: path.hasPrefix) }) {
+        if userRoots.contains(where: path.hasPrefix) {
             return (.user, .userApplicationContainer)
         }
         return (.unknown, .insufficientPathEvidence)
