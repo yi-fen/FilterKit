@@ -116,7 +116,20 @@ public struct DescriptorRelativePluginPairWorker: ConstrainedPluginPairWorker {
     }
 
     private static func realPath(_ absolutePath: String) -> String {
-        URL(fileURLWithPath: absolutePath).resolvingSymlinksInPath().standardizedFileURL.path
+        // Use POSIX realpath() rather than Foundation resolvingSymlinksInPath: the latter
+        // falls back to a text-only lstat walk once any component cannot be resolved, which
+        // can leave a Darwin layout link such as /var -> /private/var in the resulting path.
+        // realpath() walks every existing component with readlink and returns the canonical
+        // absolute path. A missing/absent path falls back to standardized form.
+        let resolved: String? = absolutePath.withCString { cPath in
+            var buffer = [CChar](repeating: 0, count: Int(PATH_MAX) + 1)
+            guard let result = realpath(cPath, &buffer) else { return nil }
+            return String(cString: result)
+        }
+        guard let resolved = resolved else {
+            return URL(fileURLWithPath: absolutePath).standardizedFileURL.path
+        }
+        return resolved.standardizedFileURL.path
     }
 
     private func openDirectoryTree(_ absolutePath: String) throws -> Int32 {
