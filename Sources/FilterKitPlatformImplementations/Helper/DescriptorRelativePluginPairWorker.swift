@@ -129,7 +129,7 @@ public struct DescriptorRelativePluginPairWorker: ConstrainedPluginPairWorker {
         guard let resolved = resolved else {
             return URL(fileURLWithPath: absolutePath).standardizedFileURL.path
         }
-        return resolved.standardizedFileURL.path
+        return URL(fileURLWithPath: resolved).standardizedFileURL.path
     }
 
     private func openDirectoryTree(_ absolutePath: String) throws -> Int32 {
