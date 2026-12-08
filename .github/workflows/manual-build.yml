@@ -37,14 +37,17 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "$JAILBREAK_ENVIRONMENT" == "roothide" ]]; then
-            git clone --depth 1 https://github.com/roothide/theos.git "$HOME/theos"
+            git clone --depth 1 --recurse-submodules https://github.com/roothide/theos.git "$HOME/theos"
           else
-            git clone --depth 1 https://github.com/theos/theos.git "$HOME/theos"
+            git clone --depth 1 --recurse-submodules https://github.com/theos/theos.git "$HOME/theos"
           fi
           echo "THEOS=$HOME/theos" >> "$GITHUB_ENV"
           echo "THEOS_PACKAGE_SCHEME=$JAILBREAK_ENVIRONMENT" >> "$GITHUB_ENV"
           echo "THEOS_DEVICE_IP=127.0.0.1" >> "$GITHUB_ENV"
           mkdir -p "$HOME/theos/toolchain/linux/iphone"
+          # bin/dm.pl is a symlink into the vendor/dm.pl submodule; the Theos
+          # DEB packager checks it is executable on PATH before `make package`.
+          test -x "$HOME/theos/bin/dm.pl" || { echo "ERROR: Theos packager dm.pl is missing or not executable (vendor/dm.pl submodule did not initialize)"; exit 1; }
           git -C "$HOME/theos" rev-parse HEAD | tee theos-commit.txt
 
       - name: Resolve Swift package and run tests
