@@ -57,4 +57,23 @@ final class PluginInventoryServiceTests: XCTestCase {
         XCTAssertEqual(result.first?.displayName, "Visible")
         XCTAssertEqual(result.first?.ownership, .filterKit)
     }
+    func testPackageListEntriesMergeOnlyByPackageIdentifier() throws {
+        let root = URL(fileURLWithPath: "/var/jb/usr/lib/TweakInject")
+        func plugin(_ id: String, packageID: String, name: String) -> PluginInventoryItem {
+            let package = DPKGPackageMetadata(identifier: packageID, name: name, version: "1.0", author: "Same Author")
+            return PluginInventoryItem(identifier: id, displayName: id,
+                dylibURL: root.appendingPathComponent(id + ".dylib"),
+                plistURL: root.appendingPathComponent(id + ".plist"),
+                ownership: .dpkg, dpkgPackage: package)
+        }
+        let entries = PluginInventoryListEntry.makeEntries(from: [
+            plugin("A", packageID: "com.example.one", name: "Same Package Name"),
+            plugin("B", packageID: "com.example.one", name: "Same Package Name"),
+            plugin("C", packageID: "com.example.two", name: "Same Package Name")
+        ])
+        XCTAssertEqual(entries.count, 2)
+        XCTAssertEqual(entries.first(where: { $0.dpkgPackage?.identifier == "com.example.one" })?.components.count, 2)
+        XCTAssertEqual(entries.first(where: { $0.dpkgPackage?.identifier == "com.example.two" })?.components.count, 1)
+    }
+
 }

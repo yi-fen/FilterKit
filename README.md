@@ -1,4 +1,4 @@
-# FilterKit 0.0.22 正式版
+# FilterKit 0.0.23 正式版
 
 本版本以 `FilterKit-0.0.17-CI-Fix4` 原始源码为唯一基线，重新实现插件扫描、DPKG 归属识别和卸载管理，不导入 0.18～0.21 的扫描/安装记录兼容逻辑。
 
@@ -6,14 +6,14 @@
 
 - 插件发现采用 Choicy `CHPTweakList` 方式：扫描当前 ElleKit 活动目录，以 plist 为入口，按同名 dylib 配对；不递归扫描，也不要求元数据完整才显示插件。
 - DPKG 识别采用 Choicy `CHPPackageInfo` 方式：读取当前 Rootless/roothide 的 `dpkg/status` 和 `dpkg/info/*.list`，以实际 dylib 文件清单关联 Package Identifier。
-- 一个 DPKG Package 可以关联多个插件组件；插件页面保持平铺，不建立软件包分组。
+- Plugins 列表按 Package Identifier 合并 DPKG 软件包：同一个包只显示一行，详情页列出该包全部插件组件；Native/非 DPKG 插件仍独立显示。
 - 插件名称、版本、作者优先读取 plist；缺少时回退到 DPKG status 中的 Name、Version、Author。
 - 删除 `ManagedPluginRegistry`、旧 `DPKGPackageOwnershipResolver`、Native/DPKG 安装回执模型及信息完整性状态判断，不再用安装来源或历史注入记录决定归属。
 - DPKG 插件通过 `dpkg -r Package-Identifier` 按软件包卸载。
 - 非 DPKG 插件进入直接文件管理路径；卸载前必须确认，确认后仅删除当前活动 ElleKit 目录中该插件配对的 dylib 和 plist。删除前再次检查 DPKG 数据库；卸载前再次检查 DPKG 数据库；只有明确命中 DPKG 包才转交 DPKG，无法识别/归属有歧义的项目显示强制删除确认。
-- 只有关联到已安装普通用户应用的插件可修改关联或卸载；仅关联系统应用、没有普通应用关联、或关联信息无法读取的插件保持只读。
+- DPKG 插件卸载不受应用关联限制，始终通过 dpkg -r 按 Package Identifier 卸载整个包。非 DPKG 插件只有关联到已安装普通用户应用才允许扩展关联和强制卸载；仅关联系统应用、没有普通应用关联或关联信息无法读取时保持只读。
 - `Filter.Bundles` 和 `Filter.Executables` 都参与普通应用关联识别。
-- 插件列表和详情移除文件大小、修改时间、注入信息完整性、文件归属诊断及内部文件名等非必要信息。
+- 插件列表优先显示独占关联应用图标；没有可用图标时显示默认插件图标。插件列表和详情继续隐藏文件大小、修改时间、注入信息完整性、文件归属诊断及内部文件名等非必要信息。
 
 ## 管理归属边界
 

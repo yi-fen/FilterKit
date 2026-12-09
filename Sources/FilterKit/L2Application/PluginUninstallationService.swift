@@ -21,6 +21,14 @@ public struct PluginUninstallationService {
         case dpkgPackage(identifier: String)
     }
 
+    /// DPKG package ownership grants package-scoped uninstall independently of app associations.
+    /// Non-DPKG direct-file removal remains gated by an installed ordinary-app association.
+    public static func canUninstall(_ plugin: PluginInventoryItem,
+                                    hasOrdinaryUserApplicationAssociation: Bool) -> Bool {
+        if plugin.ownership == .dpkg, plugin.dpkgPackage != nil { return true }
+        return hasOrdinaryUserApplicationAssociation
+    }
+
     public static func decision(for plugin: PluginInventoryItem) -> Decision {
         if let package = plugin.dpkgPackage, plugin.ownership == .dpkg {
             return .dpkgPackage(identifier: package.identifier)

@@ -25,4 +25,15 @@ final class PluginOwnershipLifecycleTests: XCTestCase {
         XCTAssertEqual(PluginUninstallationService.decision(for: plugin),
             .directFiles(identifier: "NativeOrExternal"))
     }
+    func testDPKGUninstallDoesNotDependOnOrdinaryAppAssociation() {
+        let dpkgPlugin = item("PackagePlugin", owner: .dpkg, package: "example-package")
+        XCTAssertTrue(PluginUninstallationService.canUninstall(dpkgPlugin,
+            hasOrdinaryUserApplicationAssociation: false))
+        let directPlugin = item("DirectPlugin", owner: .filterKit)
+        XCTAssertFalse(PluginUninstallationService.canUninstall(directPlugin,
+            hasOrdinaryUserApplicationAssociation: false))
+        XCTAssertTrue(PluginUninstallationService.canUninstall(directPlugin,
+            hasOrdinaryUserApplicationAssociation: true))
+    }
+
 }

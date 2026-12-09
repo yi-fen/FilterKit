@@ -57,7 +57,10 @@ public struct DPKGPackageDatabaseIndex {
             let baseIdentifier = filename.split(separator: ":", maxSplits: 1).first.map(String.init) ?? filename
             guard let package = packages[filename] ?? packages[baseIdentifier], package.installed,
                   let contents = try? String(contentsOf: listURL, encoding: .utf8) else { continue }
-            let metadata = DPKGPackageMetadata(identifier: filename,
+            // The .list filename may carry an architecture suffix (package:arch).
+            // Grouping identity must come from the Package field in status, not the
+            // raw info filename, so one Package Identifier remains one package row.
+            let metadata = DPKGPackageMetadata(identifier: package.metadata.identifier,
                 name: package.metadata.name, version: package.metadata.version,
                 author: package.metadata.author, architecture: package.metadata.architecture)
 
@@ -68,7 +71,7 @@ public struct DPKGPackageDatabaseIndex {
                 for (targetPath, rule) in targetRules {
                     let matches = listedPath == rule.physical || listedPath == rule.canonical
                         || rule.suffixes.contains { listedPath == $0 || listedPath.hasSuffix($0) }
-                    if matches { ownersByTarget[targetPath, default: [:]][filename] = metadata }
+                    if matches { ownersByTarget[targetPath, default: [:]][metadata.identifier] = metadata }
                 }
             }
         }
