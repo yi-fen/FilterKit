@@ -27,7 +27,7 @@ PY
 
 for binary in "$APP_BINARY" "$WORKER_BINARY"; do
   file "$binary" | grep -q 'Mach-O' || { echo "Not a Mach-O executable: $binary" >&2; exit 1; }
-  lipo -verify_arch arm64 "$binary" >/dev/null || { echo "Missing arm64 slice: $binary" >&2; exit 1; }
+  lipo "$binary" -verify_arch arm64 >/dev/null || { echo "Missing arm64 slice: $binary" >&2; exit 1; }
 done
 
 APP_ENTITLEMENTS="$(mktemp "${TMPDIR:-/tmp}/filterkit-app-entitlements.XXXXXX.plist")"
