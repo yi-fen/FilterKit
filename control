@@ -1,6 +1,6 @@
 Package: com.filterkit.app
 Name: FilterKit
-Version: 0.0.20
+Version: 0.0.22
 Architecture: iphoneos-arm64
 Description: FilterKit jailbreak plugin deployment and management application.
 Maintainer: FilterKit Project

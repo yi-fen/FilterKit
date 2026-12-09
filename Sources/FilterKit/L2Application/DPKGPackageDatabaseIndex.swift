@@ -1,131 +1,135 @@
 import Foundation
 
-/// Reads the active bootstrap's DPKG database. The status file supplies package
-/// identity/name/version; info/*.list supplies package-to-installed-file ownership.
-/// This mirrors Choicy's package/file association without relying on FilterKit's
-/// installation entry point or a cached DEB receipt.
+/// Choicy-style DPKG index: status supplies package metadata; each info/*.list
+/// supplies the package's installed files. Dylib ownership is resolved independently
+/// from plist parsing and from any FilterKit installation record.
+public enum DPKGFileOwnership: Sendable, Equatable {
+    case owned(DPKGPackageMetadata)
+    case notOwned
+    case unknown
+}
+
 public struct DPKGPackageDatabaseIndex {
-    private let databaseDirectoryURL: URL?
+    private struct PackageRecord {
+        let metadata: DPKGPackageMetadata
+        let installed: Bool
+    }
+
+    private let databaseURL: URL?
     private let fileManager: FileManager
-    private let logicalTweakDirectory: String
 
-    public init(databaseDirectoryURL: URL? = nil, fileManager: FileManager = .default,
-                logicalTweakDirectory: String = "/usr/lib/TweakInject") {
-        self.databaseDirectoryURL = databaseDirectoryURL
+    public init(databaseURL: URL? = nil, fileManager: FileManager = .default) {
+        self.databaseURL = databaseURL
         self.fileManager = fileManager
-        self.logicalTweakDirectory = URL(fileURLWithPath: logicalTweakDirectory).standardizedFileURL.path
     }
 
-    private var databaseURL: URL? {
-        if let databaseDirectoryURL { return databaseDirectoryURL }
-        guard let resolved = JailbreakPathProvider(rootfulEnabled: false).resolve("/var/lib/dpkg") else { return nil }
-        return URL(fileURLWithPath: resolved.physicalPath, isDirectory: true)
-    }
-
-    public func installedPackages() -> [String: DPKGPackageMetadata] {
-        guard let databaseURL,
-              let data = try? Data(contentsOf: databaseURL.appendingPathComponent("status")),
-              let text = String(data: data, encoding: .utf8) else { return [:] }
-        return Self.parseStatus(text)
-    }
-
-    public func packageMetadata(identifier: String) -> DPKGPackageMetadata? {
-        let packages = installedPackages()
-        if let exact = packages[identifier] { return exact }
-        let unqualified = Self.unqualified(identifier)
-        return packages[unqualified]
-    }
-
-    public func packagesOwning(paths: [String]) -> [String: DPKGPackageMetadata] {
-        guard let databaseURL else { return [:] }
-        let packages = installedPackages()
-        guard !packages.isEmpty else { return [:] }
-        let infoURL = databaseURL.appendingPathComponent("info", isDirectory: true)
-        guard let files = try? fileManager.contentsOfDirectory(at: infoURL,
-            includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles]) else { return [:] }
-
-        let targets = paths.filter { $0.hasPrefix("/") }
+    /// Builds the DPKG ownership map once for the complete discovered dylib set.
+    /// This mirrors Choicy's one-time package scan instead of reopening every .list
+    /// for every plugin row.
+    public func ownerships(of dylibURLs: [URL], directory: InjectionDirectory) -> [String: DPKGFileOwnership] {
+        let targets = Dictionary(dylibURLs.map { ($0.standardizedFileURL.path, $0) }, uniquingKeysWith: { first, _ in first })
         guard !targets.isEmpty else { return [:] }
-        var targetsByRelativePath: [String: Set<String>] = [:]
-        var exactTargets = Set<String>()
-        let marker = logicalTweakDirectory + "/"
-        for target in targets {
-            let normalized = URL(fileURLWithPath: target).standardizedFileURL.path
-            exactTargets.insert(normalized)
-            if let range = normalized.range(of: marker, options: .backwards) {
-                targetsByRelativePath[String(normalized[range.lowerBound...]), default: []].insert(normalized)
-            }
+        guard let database = resolvedDatabaseURL(),
+              let packages = readPackages(at: database.appendingPathComponent("status")) else {
+            return targets.mapValues { _ in .unknown }
+        }
+        let infoDirectory = database.appendingPathComponent("info", isDirectory: true)
+        guard let files = try? fileManager.contentsOfDirectory(at: infoDirectory,
+            includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles]) else {
+            return targets.mapValues { _ in .unknown }
         }
 
-        var ownersByTarget: [String: Set<String>] = [:]
+        let targetRules = targets.mapValues { dylibURL -> (physical: String, canonical: String, suffixes: [String]) in
+            let filename = dylibURL.lastPathComponent
+            let logicalDirectory = directory.logicalPath.hasSuffix("/")
+                ? String(directory.logicalPath.dropLast()) : directory.logicalPath
+            let canonical = directory.canonicalPath.hasSuffix("/")
+                ? directory.canonicalPath + filename : directory.canonicalPath + "/" + filename
+            return (dylibURL.standardizedFileURL.path, canonical,
+                    [logicalDirectory + "/" + filename,
+                     "/usr/lib/TweakInject/" + filename,
+                     "/Library/MobileSubstrate/DynamicLibraries/" + filename])
+        }
+
+        var ownersByTarget: [String: [String: DPKGPackageMetadata]] = [:]
         for listURL in files where listURL.pathExtension == "list" {
-            let filePackageID = listURL.deletingPathExtension().lastPathComponent
-            let packageID = packages[filePackageID] != nil ? filePackageID : Self.unqualified(filePackageID)
-            guard packages[packageID] != nil,
+            let filename = listURL.deletingPathExtension().lastPathComponent
+            let baseIdentifier = filename.split(separator: ":", maxSplits: 1).first.map(String.init) ?? filename
+            guard let package = packages[filename] ?? packages[baseIdentifier], package.installed,
                   let contents = try? String(contentsOf: listURL, encoding: .utf8) else { continue }
+            let metadata = DPKGPackageMetadata(identifier: filename,
+                name: package.metadata.name, version: package.metadata.version,
+                author: package.metadata.author, architecture: package.metadata.architecture)
+
             for raw in contents.split(whereSeparator: \.isNewline) {
-                var listed = String(raw).trimmingCharacters(in: .whitespacesAndNewlines)
-                if listed.hasPrefix("./") { listed = "/" + String(listed.dropFirst(2)) }
-                guard listed.hasPrefix("/") else { continue }
-                let normalized = URL(fileURLWithPath: listed).standardizedFileURL.path
-                if exactTargets.contains(normalized) {
-                    ownersByTarget[normalized, default: []].insert(packageID)
-                }
-                if let range = normalized.range(of: marker, options: .backwards) {
-                    let key = String(normalized[range.lowerBound...])
-                    for target in targetsByRelativePath[key] ?? [] {
-                        ownersByTarget[target, default: []].insert(packageID)
-                    }
+                let listedPath = URL(fileURLWithPath: String(raw).trimmingCharacters(in: .whitespacesAndNewlines))
+                    .standardizedFileURL.path
+                guard URL(fileURLWithPath: listedPath).pathExtension == "dylib" else { continue }
+                for (targetPath, rule) in targetRules {
+                    let matches = listedPath == rule.physical || listedPath == rule.canonical
+                        || rule.suffixes.contains { listedPath == $0 || listedPath.hasSuffix($0) }
+                    if matches { ownersByTarget[targetPath, default: [:]][filename] = metadata }
                 }
             }
         }
 
-        var result: [String: DPKGPackageMetadata] = [:]
-        for (path, owners) in ownersByTarget where owners.count == 1 {
-            if let owner = owners.first, let metadata = packages[owner] { result[path] = metadata }
+        var result: [String: DPKGFileOwnership] = [:]
+        for targetPath in targets.keys {
+            let owners = ownersByTarget[targetPath] ?? [:]
+            if owners.count == 1, let package = owners.values.first {
+                result[targetPath] = .owned(package)
+            } else if owners.isEmpty {
+                result[targetPath] = .notOwned
+            } else {
+                result[targetPath] = .unknown
+            }
         }
-        // Ambiguous basename/path ownership is deliberately not guessed.
         return result
     }
 
-    public static func parseStatus(_ text: String) -> [String: DPKGPackageMetadata] {
-        var result: [String: DPKGPackageMetadata] = [:]
-        for paragraph in text.components(separatedBy: "\n\n") {
+    public func ownership(of dylibURL: URL, directory: InjectionDirectory) -> DPKGFileOwnership {
+        ownerships(of: [dylibURL], directory: directory)[dylibURL.standardizedFileURL.path] ?? .unknown
+    }
+
+    public func packageOwning(dylibURL: URL, directory: InjectionDirectory) -> DPKGPackageMetadata? {
+        if case .owned(let package) = ownership(of: dylibURL, directory: directory) { return package }
+        return nil
+    }
+
+    private func resolvedDatabaseURL() -> URL? {
+        if let databaseURL { return databaseURL }
+        return JailbreakPathProvider(rootfulEnabled: false)
+            .resolve("/var/lib/dpkg").map { URL(fileURLWithPath: $0.physicalPath, isDirectory: true) }
+    }
+
+    private func readPackages(at statusURL: URL) -> [String: PackageRecord]? {
+        guard let text = try? String(contentsOf: statusURL, encoding: .utf8) else { return nil }
+        var result: [String: PackageRecord] = [:]
+        let normalizedText = text.replacingOccurrences(of: "\r\n", with: "\n")
+        for paragraph in normalizedText.components(separatedBy: "\n\n") {
             var fields: [String: String] = [:]
             var currentKey: String?
-            for rawLine in paragraph.split(whereSeparator: \.isNewline) {
-                let line = String(rawLine)
+            for line in paragraph.split(whereSeparator: \.isNewline).map(String.init) {
                 if line.hasPrefix(" ") || line.hasPrefix("\t") {
-                    if let key = currentKey { fields[key, default: ""] += "\n" + line }
+                    if let key = currentKey { fields[key, default: ""] += "\n" + line.trimmingCharacters(in: .whitespaces) }
                     continue
                 }
-                guard let colon = line.firstIndex(of: ":") else { currentKey = nil; continue }
-                let key = String(line[..<colon])
-                fields[key] = String(line[line.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
+                guard let separator = line.firstIndex(of: ":") else { currentKey = nil; continue }
+                let key = String(line[..<separator])
+                fields[key] = String(line[line.index(after: separator)...]).trimmingCharacters(in: .whitespaces)
                 currentKey = key
             }
-            guard let package = fields["Package"], !package.isEmpty,
-                  let state = fields["Status"]?.split(whereSeparator: \.isWhitespace).last,
-                  !["not-installed", "config-files"].contains(String(state)) else { continue }
-            result[package] = DPKGPackageMetadata(identifier: package,
-                name: fields["Name"], version: fields["Version"], architecture: fields["Architecture"])
+            guard let identifier = fields["Package"], !identifier.isEmpty else { continue }
+            let status = fields["Status"] ?? ""
+            // The first status token may be install/hold/deinstall; the final token
+            // is the actual dpkg state. Keep installed and partially configured states,
+            // but exclude removed packages that only retain config files.
+            let currentState = status.split(whereSeparator: \.isWhitespace).last.map(String.init) ?? ""
+            let installed = status.isEmpty || !["not-installed", "config-files"].contains(currentState)
+            result[identifier] = PackageRecord(metadata: DPKGPackageMetadata(
+                identifier: identifier, name: fields["Name"], version: fields["Version"],
+                author: fields["Author"], architecture: fields["Architecture"]), installed: installed)
         }
         return result
-    }
-
-    public static func matchesInstalledPath(_ listedPath: String, target: String,
-                                            logicalTweakDirectory: String = "/usr/lib/TweakInject") -> Bool {
-        let listed = URL(fileURLWithPath: listedPath).standardizedFileURL.path
-        let actual = URL(fileURLWithPath: target).standardizedFileURL.path
-        if listed == actual { return true }
-        let directory = URL(fileURLWithPath: logicalTweakDirectory).standardizedFileURL.path
-        let suffix = directory + "/"
-        guard let listedRange = listed.range(of: suffix, options: .backwards),
-              let actualRange = actual.range(of: suffix, options: .backwards) else { return false }
-        return String(listed[listedRange.lowerBound...]) == String(actual[actualRange.lowerBound...])
-    }
-
-    private static func unqualified(_ identifier: String) -> String {
-        identifier.split(separator: ":", maxSplits: 1).first.map(String.init) ?? identifier
     }
 }

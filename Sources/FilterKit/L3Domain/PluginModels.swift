@@ -36,14 +36,11 @@ public struct PluginInstallResult: Sendable, Equatable {
     public let pluginIdentifier: String
     public let installedPaths: [String]
     public let message: String
-    public let ownership: PluginOwnership
     public let dpkgPackage: DPKGPackageMetadata?
     public init(status: PluginInstallStatus, pluginIdentifier: String, installedPaths: [String] = [],
-                message: String, ownership: PluginOwnership = .externalOrUnknown,
-                dpkgPackage: DPKGPackageMetadata? = nil) {
+                message: String, dpkgPackage: DPKGPackageMetadata? = nil) {
         self.status = status; self.pluginIdentifier = pluginIdentifier
         self.installedPaths = installedPaths; self.message = message
-        self.ownership = ownership
         self.dpkgPackage = dpkgPackage
     }
 }
@@ -60,9 +57,6 @@ public enum PluginInstallError: Error, LocalizedError, Equatable {
     case privilegeExecutionUnavailable(String)
     case commandFailed(String)
     case fileVerificationFailed(String)
-    case ownershipUnknown
-    case installationRecordMissing
-    case sharedDPKGPackage(String, [String])
 
     public var errorDescription: String? {
         switch self {
@@ -77,9 +71,6 @@ public enum PluginInstallError: Error, LocalizedError, Equatable {
         case let .privilegeExecutionUnavailable(reason): return "无法取得执行权限：\(reason)"
         case let .commandFailed(reason): return "执行失败：\(reason)"
         case let .fileVerificationFailed(path): return "部署后文件验证失败：\(path)"
-        case .ownershipUnknown: return "无法确认插件管理归属，FilterKit 不会擅自卸载。"
-        case .installationRecordMissing: return "找不到可信的安装记录，不能安全卸载。"
-        case let .sharedDPKGPackage(package, plugins): return "该插件属于 DPKG 软件包 \(package)，该包还包含其他插件（\(plugins.joined(separator: "、"))）。必须按整个软件包卸载，不能单独删除其中一个插件。"
         }
     }
 }

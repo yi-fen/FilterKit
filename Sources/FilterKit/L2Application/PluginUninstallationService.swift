@@ -1,68 +1,62 @@
 import Foundation
 
-/// Single ownership-aware uninstall decision point. Native files are removed only
-/// from a matching FilterKit receipt; DPKG is always removed at package granularity.
+/// One uninstall decision point. A DPKG-owned dylib is removed by Package Identifier;
+/// a non-DPKG plugin is removed as its discovered dylib/plist pair after UI confirmation.
 public struct PluginUninstallationService {
     private let paths: InjectionPathProvider
     private let deployer: FileDeployer
     private let dpkg: DPKGInstaller
-    private let registry: ManagedPluginRegistry
+    private let dpkgIndex: DPKGPackageDatabaseIndex
 
     public init(paths: InjectionPathProvider = .init(), deployer: FileDeployer = .init(),
-                dpkg: DPKGInstaller = .init(), registry: ManagedPluginRegistry = .init()) {
-        self.paths = paths; self.deployer = deployer; self.dpkg = dpkg; self.registry = registry
+                dpkg: DPKGInstaller = .init(), dpkgIndex: DPKGPackageDatabaseIndex = .init()) {
+        self.paths = paths
+        self.deployer = deployer
+        self.dpkg = dpkg
+        self.dpkgIndex = dpkgIndex
     }
 
     public enum Decision: Equatable {
-        case native(identifier: String)
+        case directFiles(identifier: String)
         case dpkgPackage(identifier: String)
-        case blocked(PluginInstallError)
     }
 
-    public static func decision(for plugin: PluginInventoryItem, inventory: [PluginInventoryItem]) -> Decision {
-        switch plugin.ownership {
-        case .filterKit:
-            return .native(identifier: plugin.identifier)
-        case .dpkg:
-            guard let package = plugin.dpkgPackage else { return .blocked(.ownershipUnknown) }
-            let siblings = inventory.filter { $0.dpkgPackage?.identifier == package.identifier }
-            if siblings.count > 1 {
-                return .blocked(.sharedDPKGPackage(package.identifier, siblings.map(\.identifier).sorted()))
-            }
+    public static func decision(for plugin: PluginInventoryItem) -> Decision {
+        if let package = plugin.dpkgPackage, plugin.ownership == .dpkg {
             return .dpkgPackage(identifier: package.identifier)
-        case .externalOrUnknown:
-            return .blocked(.ownershipUnknown)
         }
+        return .directFiles(identifier: plugin.identifier)
     }
 
-    /// Removes a Native plugin. The caller must supply the currently scanned item;
-    /// the stored receipt, ownership and active directory are rechecked before deletion.
-    public func uninstallNative(identifier: String) throws {
-        guard let record = registry.installationRecord(identifier: identifier),
-              record.ownership == .filterKit, record.backend == .native else { throw PluginInstallError.installationRecordMissing }
-        let directory = try paths.resolve()
-        try deployer.remove(installedPaths: record.installedPaths, from: directory)
-        try registry.removeInstallationRecord(identifier: identifier)
-        NotificationCenter.default.post(name: .filterKitPluginInventoryDidChange, object: nil)
-    }
-
-    /// DPKG uninstall is explicitly package-scoped. This method intentionally does
-    /// not offer per-dylib deletion for a DPKG-owned component.
     public func uninstallDPKGPackage(_ packageIdentifier: String) throws {
-        guard DPKGPackageDatabaseIndex().packageMetadata(identifier: packageIdentifier) != nil else {
-            throw PluginInstallError.ownershipUnknown
-        }
+        // DPKG's own database is authoritative. No FilterKit receipt is required.
         try dpkg.remove(packageIdentifier: packageIdentifier)
         NotificationCenter.default.post(name: .filterKitPluginInventoryDidChange, object: nil)
     }
 
-    /// A selected component cannot silently remove sibling plugins from the same
-    /// Debian package. The UI can then ask for an explicit package-level action.
-    public func uninstall(_ plugin: PluginInventoryItem, inventory: [PluginInventoryItem]) throws {
-        switch Self.decision(for: plugin, inventory: inventory) {
-        case .native(let identifier): try uninstallNative(identifier: identifier)
+    /// Force-removes only the exact pair currently discovered in the active ElleKit
+    /// directory. FileDeployer validates both paths against that directory before rm.
+    public func forceUninstallFiles(_ plugin: PluginInventoryItem) throws {
+        let directory = try paths.resolve()
+        switch dpkgIndex.ownership(of: plugin.dylibURL, directory: directory) {
+        case .owned(let package):
+            throw PluginInstallError.commandFailed("该插件当前属于 DPKG 软件包 \(package.identifier)，必须通过 DPKG 卸载，不能直接删除文件。")
+        case .unknown, .notOwned:
+            // The caller has already shown an explicit force-delete confirmation.
+            // Unknown/ambiguous ownership intentionally follows this path; a known
+            // DPKG owner is the only state that redirects to package removal.
+            break
+        }
+        let pathsToRemove = [plugin.dylibURL.standardizedFileURL.path,
+                             plugin.plistURL.standardizedFileURL.path]
+        try deployer.remove(installedPaths: pathsToRemove, from: directory)
+        NotificationCenter.default.post(name: .filterKitPluginInventoryDidChange, object: nil)
+    }
+
+    public func uninstall(_ plugin: PluginInventoryItem) throws {
+        switch Self.decision(for: plugin) {
         case .dpkgPackage(let identifier): try uninstallDPKGPackage(identifier)
-        case .blocked(let error): throw error
+        case .directFiles: try forceUninstallFiles(plugin)
         }
     }
 }

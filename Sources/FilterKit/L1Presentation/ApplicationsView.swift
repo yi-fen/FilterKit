@@ -347,7 +347,6 @@ private struct ApplicationDetailView: View {
         switch ownership {
         case .filterKit: return "FilterKit 管理"
         case .dpkg: return "DPKG 管理"
-        case .externalOrUnknown: return "外部 / 未知 · 只读"
         }
     }
 
@@ -406,12 +405,7 @@ private struct ApplicationDetailView: View {
             }
             let output = results.map { result in
                 let status = result.status == .failed ? "失败" : (result.status == .deployed ? "文件已部署·等待目标应用重新启动（尚未确认运行时加载）" : "已安装")
-                let ownership: String
-                switch result.ownership {
-                case .filterKit: ownership = "FilterKit Native"
-                case .dpkg: ownership = "DPKG"
-                case .externalOrUnknown: ownership = "未知归属"
-                }
+                let ownership = result.status == .installedByDPKG ? "DPKG" : "FilterKit Native"
                 let paths = result.installedPaths.isEmpty ? "" : "\n" + result.installedPaths.joined(separator: "\n")
                 return "[\(status)] \(result.pluginIdentifier) · \(ownership)：\(result.message)\(paths)"
             }.joined(separator: "\n\n")

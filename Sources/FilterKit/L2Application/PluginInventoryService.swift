@@ -1,124 +1,78 @@
 import Foundation
 
-/// Reads the active injection directory on every request. It deliberately does not
-/// persist a plugin inventory snapshot; the filesystem remains the source of truth.
+/// Mirrors Choicy's discovery boundary: enumerate the active injection directory,
+/// start from each plist, and pair only a same-basename dylib. DPKG ownership is a
+/// separate pass over status + info/*.list and uses the dylib as the authoritative file.
 public struct PluginInventoryService {
     private let paths: InjectionPathProvider
-    private let registry: ManagedPluginRegistry
     private let fileManager: FileManager
     private let injectionDirectoryURL: URL?
+    private let dpkgIndex: DPKGPackageDatabaseIndex
 
-    public init(paths: InjectionPathProvider = .init(), registry: ManagedPluginRegistry = .init(),
-                fileManager: FileManager = .default, injectionDirectoryURL: URL? = nil) {
+    public init(paths: InjectionPathProvider = .init(), fileManager: FileManager = .default,
+                injectionDirectoryURL: URL? = nil, dpkgIndex: DPKGPackageDatabaseIndex = .init()) {
         self.paths = paths
-        self.registry = registry
         self.fileManager = fileManager
         self.injectionDirectoryURL = injectionDirectoryURL
-    }
-
-    /// Scans file artifacts first, resolves package ownership independently, then
-    /// folds all components owned by the same Debian package into one entity.
-    public func scanGroups() throws -> [PluginInventoryGroup] {
-        PluginInventoryGroup.grouped(try scan())
+        self.dpkgIndex = dpkgIndex
     }
 
     public func scan() throws -> [PluginInventoryItem] {
         let directory: URL
-        let logicalInjectionDirectory: String
+        let injectionDirectory: InjectionDirectory
         if let injectionDirectoryURL {
-            directory = injectionDirectoryURL
-            logicalInjectionDirectory = "/usr/lib/TweakInject"
+            directory = injectionDirectoryURL.standardizedFileURL
+            injectionDirectory = InjectionDirectory(path: directory.path,
+                logicalPath: "/usr/lib/TweakInject", canonicalPath: directory.resolvingSymlinksInPath().path,
+                environment: .unknown)
         } else {
             do {
-                let resolved = try paths.resolve()
-                directory = URL(fileURLWithPath: resolved.path, isDirectory: true)
-                logicalInjectionDirectory = resolved.logicalPath
-            } catch {
-                throw PluginInventoryError.injectionDirectoryUnavailable
-            }
+                injectionDirectory = try paths.resolve()
+                directory = URL(fileURLWithPath: injectionDirectory.path, isDirectory: true)
+            } catch { throw PluginInventoryError.injectionDirectoryUnavailable }
         }
 
         let urls: [URL]
         do {
             urls = try fileManager.contentsOfDirectory(at: directory,
-                includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey],
-                options: [])
-        } catch {
-            throw PluginInventoryError.directoryUnreadable(error.localizedDescription)
-        }
+                includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles])
+        } catch { throw PluginInventoryError.directoryUnreadable(error.localizedDescription) }
 
-        // ElleKit's Rootless loader enumerates both .dylib and .plist artifacts,
-        // strips only the final extension, deduplicates the basenames, then loads
-        // the matching pair. Mirror that discovery boundary without recursive scans.
-        let regularFiles = urls.filter { url in
-            (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
+        let regularFiles = urls.filter {
+            (try? $0.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
         }
-        var artifacts: [String: (dylib: URL?, plist: URL?)] = [:]
-        for url in regularFiles {
-            let ext = url.pathExtension
-            // ElleKit's upstream loader matches lowercase suffixes exactly.
-            guard ext == "dylib" || ext == "plist" else { continue }
-            let identifier = url.deletingPathExtension().lastPathComponent
-            var pair = artifacts[identifier] ?? (nil, nil)
-            if ext == "dylib" { pair.dylib = url } else { pair.plist = url }
-            artifacts[identifier] = pair
-        }
+        let dylibs = Dictionary(regularFiles.filter { $0.pathExtension == "dylib" }
+            .map { ($0.deletingPathExtension().lastPathComponent, $0) }, uniquingKeysWith: { first, _ in first })
 
-        let allArtifactPaths = artifacts.values.flatMap { pair in [pair.dylib?.path, pair.plist?.path].compactMap { $0 } }
-        let dpkgOwners = DPKGPackageOwnershipResolver(databaseIndex: .init(
-            logicalTweakDirectory: logicalInjectionDirectory)).packagesOwning(paths: allArtifactPaths)
+        let pairs: [(identifier: String, dylib: URL, plist: URL)] = regularFiles.compactMap { plist in
+            guard plist.pathExtension == "plist" else { return nil }
+            let identifier = plist.deletingPathExtension().lastPathComponent
+            guard let dylib = dylibs[identifier] else { return nil }
+            return (identifier, dylib, plist)
+        }
+        let ownerships = dpkgIndex.ownerships(of: pairs.map(\.dylib), directory: injectionDirectory)
 
         var result: [PluginInventoryItem] = []
-        result.reserveCapacity(artifacts.count)
-        for (identifier, pair) in artifacts {
-            // Keep expected URLs stable for UI and diagnostics when one half is absent.
-            let dylib = pair.dylib ?? directory.appendingPathComponent(identifier).appendingPathExtension("dylib")
-            let plist = pair.plist ?? directory.appendingPathComponent(identifier).appendingPathExtension("plist")
-            let plistData = pair.plist.flatMap { try? Data(contentsOf: $0) }
-            let parsed = plistData.flatMap(parseMetadata)
-            let informationStatus: PluginInformationStatus
-            if pair.dylib == nil {
-                informationStatus = .missingDylib
-            } else if pair.plist == nil {
-                informationStatus = .autoCompletable
-            } else if parsed != nil {
-                informationStatus = .complete
+        result.reserveCapacity(pairs.count)
+        for pair in pairs {
+            let metadata = parseMetadata((try? Data(contentsOf: pair.plist)) ?? Data())
+            let package: DPKGPackageMetadata?
+            if let ownership = ownerships[pair.dylib.standardizedFileURL.path],
+               case .owned(let resolved) = ownership {
+                package = resolved
             } else {
-                informationStatus = .invalid
+                package = nil
             }
-
-            let metadataURL = pair.dylib ?? pair.plist!
-            let values = try? metadataURL.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
-            let size = Int64(values?.fileSize ?? 0)
-            let isManaged = pair.dylib != nil && registry.containsNativeInstallation(
-                identifier: identifier, dylibPath: dylib.path, plistPath: plist.path)
-            // The live DPKG database is authoritative. dpkg-query is only the
-            // resolver's fallback when the .list path representation differs.
-            let dylibOwner = pair.dylib.flatMap { dpkgOwners[$0.path] }
-            let plistOwner = pair.plist.flatMap { dpkgOwners[$0.path] }
-            // Conflicting ownership between the two halves is ambiguous; never
-            // guess which package controls this logical plugin.
-            let dpkgPackage: DPKGPackageMetadata?
-            if let dylibOwner, let plistOwner, dylibOwner.identifier != plistOwner.identifier {
-                dpkgPackage = nil
-            } else {
-                dpkgPackage = dylibOwner ?? plistOwner
-            }
-            // Real, consistent DPKG ownership always wins over a stale Native receipt.
-            let ownership: PluginOwnership = dpkgPackage != nil ? .dpkg : (isManaged && dylibOwner == nil && plistOwner == nil ? .filterKit : .externalOrUnknown)
+            let owner: PluginOwnership = package == nil ? .filterKit : .dpkg
             result.append(PluginInventoryItem(
-                identifier: identifier,
-                displayName: parsed?.name ?? identifier,
-                dylibURL: dylib,
-                plistURL: plist,
-                fileSize: size,
-                modifiedAt: values?.contentModificationDate,
-                version: parsed?.version,
-                author: parsed?.author,
-                isFilterKitManaged: ownership == .filterKit,
-                informationStatus: informationStatus,
-                ownership: ownership,
-                dpkgPackage: dpkgPackage
+                identifier: pair.identifier,
+                displayName: metadata.name ?? package?.name ?? pair.identifier,
+                dylibURL: pair.dylib,
+                plistURL: pair.plist,
+                version: metadata.version ?? package?.version,
+                author: metadata.author ?? package?.author,
+                ownership: owner,
+                dpkgPackage: package
             ))
         }
 
@@ -128,19 +82,20 @@ public struct PluginInventoryService {
         }
     }
 
-    private func parseMetadata(_ data: Data) -> (name: String?, version: String?, author: String?)? {
-        guard let root = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
-              let filter = root["Filter"] as? [String: Any] else { return nil }
-        // ElleKit decodes these optional fields as [String]?. A wrong value type
-        // makes the upstream Codable decode fail, so do not mark such a plist complete.
-        if let bundles = filter["Bundles"], !(bundles is [String]) { return nil }
-        if let executables = filter["Executables"], !(executables is [String]) { return nil }
-        // Common optional metadata keys are read when present. Filename remains the
-        // stable fallback; metadata absence never causes a valid Filter plist to vanish.
-        let name = (root["Name"] as? String) ?? (root["CFBundleName"] as? String)
-        let version = (root["Version"] as? String) ?? (root["CFBundleVersion"] as? String)
-        let author = (root["Author"] as? String)
-        _ = filter
-        return (name, version, author)
+    private func parseMetadata(_ data: Data) -> (name: String?, version: String?, author: String?) {
+        guard !data.isEmpty,
+              let root = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any] else {
+            return (nil, nil, nil)
+        }
+        return (
+            nonEmpty(root["Name"] as? String) ?? nonEmpty(root["CFBundleName"] as? String),
+            nonEmpty(root["Version"] as? String) ?? nonEmpty(root["CFBundleVersion"] as? String),
+            nonEmpty(root["Author"] as? String) ?? nonEmpty(root["Creator"] as? String)
+        )
+    }
+
+    private func nonEmpty(_ value: String?) -> String? {
+        guard let value = value?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else { return nil }
+        return value
     }
 }

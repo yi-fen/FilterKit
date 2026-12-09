@@ -1,52 +1,24 @@
-# FilterKit 0.0.20 正式版
+# FilterKit 0.0.22 正式版
 
-基于 0.0.18 正式版，完成 DPKG 与 FilterKit Native 双归属识别重构。六层架构、已验证的 Native 文件部署执行链、Rootless/roothide 在线 Theos 构建流程均保持不变。
+本版本以 `FilterKit-0.0.17-CI-Fix4` 原始源码为唯一基线，重新实现插件扫描、DPKG 归属识别和卸载管理，不导入 0.18～0.21 的扫描/安装记录兼容逻辑。
 
 ## 本轮核心变化
 
-- 删除安装入口来源（Applications 手动选择 / 插件源下载）作为持久化依据；安装服务不再接收或记录 source。
-- 删除旧 DPKG 安装回执缓存作为归属依据。DPKG 归属只从当前越狱环境的 `var/lib/dpkg/status` 与 `var/lib/dpkg/info/*.list` 实时解析，`dpkg-query -S` 作为路径布局兼容回退。
-- 按 Choicy 的模型建立 Package ↔ 文件路径映射：`Package`、可选 `Name`、`Version` 来自 status；具体 dylib/plist 路径来自对应 `.list`。
-- Rootless / roothide 的 DPKG 数据库路径由动态 jbroot 转换解析，不硬编码 `/var/jb` 或 `.jbroot-*`。
-- FilterKit Native 只依据写入并重新读取验证的 Native 安装回执，以及插件 dylib/plist 的精确路径匹配确认归属。
-- Applications 与 Plugins 共用同一份 PluginInventoryService 识别结果；应用级关联服务也改用同一 Native 回执判定，不再读取旧 managed-plugins 镜像。
-- 安装回执删除 `source`、`inputKind`、`informationStatus`、`recordState` 等入口/输入/完整性字段。插件信息完整性仍作为扫描结果的独立属性，不参与管理归属判断。
-- 旧版 DPKG 回执在读取时被忽略；旧 Native 回执中额外的历史字段不参与判断。旧 `managed-plugins.json` 不再读取或写入。
-- DEB 一律交给 DPKG。通过 `dpkg-deb --info`、`--contents` 和完整 control stanza 检查封包结构及 `Package`、`Version`、`Architecture`；可选 `Name` 一并保存。DEB 合法但不包含插件组件，仍由 DPKG 安装，不会改走 Native。
-- DPKG 卸载按软件包身份执行，并要求当前 DPKG status 数据库仍能确认该包；Native 卸载只接受匹配的 Native 回执。
+- 插件发现采用 Choicy `CHPTweakList` 方式：扫描当前 ElleKit 活动目录，以 plist 为入口，按同名 dylib 配对；不递归扫描，也不要求元数据完整才显示插件。
+- DPKG 识别采用 Choicy `CHPPackageInfo` 方式：读取当前 Rootless/roothide 的 `dpkg/status` 和 `dpkg/info/*.list`，以实际 dylib 文件清单关联 Package Identifier。
+- 一个 DPKG Package 可以关联多个插件组件；插件页面保持平铺，不建立软件包分组。
+- 插件名称、版本、作者优先读取 plist；缺少时回退到 DPKG status 中的 Name、Version、Author。
+- 删除 `ManagedPluginRegistry`、旧 `DPKGPackageOwnershipResolver`、Native/DPKG 安装回执模型及信息完整性状态判断，不再用安装来源或历史注入记录决定归属。
+- DPKG 插件通过 `dpkg -r Package-Identifier` 按软件包卸载。
+- 非 DPKG 插件进入直接文件管理路径；卸载前必须确认，确认后仅删除当前活动 ElleKit 目录中该插件配对的 dylib 和 plist。删除前再次检查 DPKG 数据库；卸载前再次检查 DPKG 数据库；只有明确命中 DPKG 包才转交 DPKG，无法识别/归属有歧义的项目显示强制删除确认。
+- 只有关联到已安装普通用户应用的插件可修改关联或卸载；仅关联系统应用、没有普通应用关联、或关联信息无法读取的插件保持只读。
+- `Filter.Bundles` 和 `Filter.Executables` 都参与普通应用关联识别。
+- 插件列表和详情移除文件大小、修改时间、注入信息完整性、文件归属诊断及内部文件名等非必要信息。
 
-## 归属规则
+## 管理归属边界
 
-| 当前文件状态 | 管理归属 |
-|---|---|
-| DPKG status + `.list` 确认文件属于已登记软件包 | DPKG |
-| DPKG 查询确认文件归属 | DPKG |
-| 无 DPKG 文件归属，且存在完整、路径匹配的 Native 回执 | FilterKit Native |
-| 两者均无法证明 | 外部 / 未知 |
+本版本不再保存安装来源/安装回执来推断插件来源。DPKG 是由实时 `.list` 文件清单证明的；没有 DPKG 归属的插件进入 FilterKit 的直接文件操作路径。这里的“FilterKit 文件管理”表示操作路径，不宣称能够证明该文件最初由 FilterKit 安装。正因来源不能证明，直接删除始终要求用户二次确认。
 
-插件信息完整性（dylib、plist、Filter 配置）与管理归属完全独立。文件信息完整不代表由 FilterKit 安装；手动选择入口也不再决定归属。
+## 架构与构建
 
-## DEB 与插件组件
-
-DEB 封包完整性和插件组件完整性是两个独立问题。合法 DEB 即使没有 dylib/plist，仍然交给 DPKG；安装后是否出现在插件清单，取决于 ElleKit 活动目录实际发现的插件文件。
-
-## 构建
-
-GitHub Actions 保留两个独立构建任务：Rootless 使用官方 Theos，roothide 使用 roothide/Theos；macOS 使用 `macos-latest`，iOS SDK 使用 Runner 当前 Xcode 提供的 SDK，不固定具体版本。最终 Mach-O 使用 ldid 签名后再由 Theos 打包 DEB。Rootful 不在支持范围内。
-
-## 验证边界
-
-本轮仅修改既有测试以适配新的权威模型，没有新增测试专用生产代码。现有 50 项 Swift Package 测试全部通过。当前执行环境不能替代 GitHub macOS Runner 的 Xcode/双 Theos 在线构建，也不能替代 Dopamine Rootless/roothide 真机验证。0.0.18 已在设备完成的 DYYY Native 文件部署链没有改动，但 0.0.19 的归属识别仍需在设备上用 DPKG 安装插件与 Native 手动部署插件分别验收。
-
-
-## 0.0.20：Choicy 式双源扫描与软件包级插件归并
-
-- 扫描流程分为实际注入目录文件发现、DPKG status + info/*.list 归属解析、Native 回执核对和统一归并。
-- 新增 `PluginInventoryGroup`：同一个 DPKG Package 只生成一个父级实体，其 dylib/plist 插件组件作为子项；Native 与 External/Unknown 仍按独立插件显示。
-- Dylib 与 plist 若分别被不同 DPKG 包拥有，归属判定为冲突未知，不猜测、不赋予任一包管理权。
-- 文件扫描仅发现组件，不授予 FilterKit 管理权；DPKG 归属优先于过期 Native 回执。
-- DPKG 卸载仍按 Package Identifier 执行，详情确认明确提示卸载整个包，避免单独删除某个组件。
-- 插件列表与详情移除注入信息完整性、文件归属、物理文件名/路径、文件大小和修改时间等诊断信息；保留名称、版本、作者、软件包信息及应用关联功能。
-- 现有 50 项测试基础上新增软件包归并测试；测试结果见本轮构建记录。
-
-本轮不改变六层架构、Native 部署链、应用关联模型或安装入口规则。当前环境可运行 Swift Package 回归测试，但不能替代 GitHub macOS Xcode/双 Theos 在线构建及 Dopamine Rootless/roothide 真机验收。
+保持既定六层逻辑架构、单一主工程、Rootless/roothide 双构建；不支持 Rootful，不增加 Helper 或常驻 RootDaemon。在线构建使用 macOS Runner、匹配的 Theos 发行版和 ldid 签名。

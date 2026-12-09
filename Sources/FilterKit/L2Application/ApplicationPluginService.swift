@@ -8,16 +8,18 @@ public struct ApplicationPluginService {
     private struct OverrideRecord: Codable, Sendable {
         var originalPlist: Data
         var disabledBundleIdentifiers: Set<String>
+        var disabledExecutableNames: Set<String>
         var extendedBundleIdentifiers: Set<String>
 
         private enum CodingKeys: String, CodingKey {
-            case originalPlist, disabledBundleIdentifiers, extendedBundleIdentifiers
+            case originalPlist, disabledBundleIdentifiers, disabledExecutableNames, extendedBundleIdentifiers
         }
 
         init(originalPlist: Data, disabledBundleIdentifiers: Set<String> = [],
-             extendedBundleIdentifiers: Set<String> = []) {
+             disabledExecutableNames: Set<String> = [], extendedBundleIdentifiers: Set<String> = []) {
             self.originalPlist = originalPlist
             self.disabledBundleIdentifiers = disabledBundleIdentifiers
+            self.disabledExecutableNames = disabledExecutableNames
             self.extendedBundleIdentifiers = extendedBundleIdentifiers
         }
 
@@ -25,21 +27,20 @@ public struct ApplicationPluginService {
             let container = try decoder.container(keyedBy: CodingKeys.self)
             originalPlist = try container.decode(Data.self, forKey: .originalPlist)
             disabledBundleIdentifiers = try container.decodeIfPresent(Set<String>.self, forKey: .disabledBundleIdentifiers) ?? []
+            disabledExecutableNames = try container.decodeIfPresent(Set<String>.self, forKey: .disabledExecutableNames) ?? []
             extendedBundleIdentifiers = try container.decodeIfPresent(Set<String>.self, forKey: .extendedBundleIdentifiers) ?? []
         }
     }
 
     private let paths: InjectionPathProvider
-    private let registry: ManagedPluginRegistry
     private let fileManager: FileManager
     private let stateDirectory: URL
     private let injectionDirectoryURL: URL?
 
-    public init(paths: InjectionPathProvider = .init(), registry: ManagedPluginRegistry = .init(),
+    public init(paths: InjectionPathProvider = .init(),
                 fileManager: FileManager = .default, stateDirectory: URL? = nil,
                 injectionDirectoryURL: URL? = nil) {
         self.paths = paths
-        self.registry = registry
         self.fileManager = fileManager
         self.injectionDirectoryURL = injectionDirectoryURL
         if let stateDirectory {
@@ -56,11 +57,11 @@ public struct ApplicationPluginService {
     public func plugins(for application: ApplicationDescriptor) throws -> [ApplicationPluginDescriptor] {
         // Both Plugins and Applications now consume the same discovery result.
         // This prevents the two pages from applying different dylib/plist pairing rules.
-        let inventory = try PluginInventoryService(paths: paths, registry: registry,
+        let inventory = try PluginInventoryService(paths: paths,
             fileManager: fileManager, injectionDirectoryURL: injectionDirectoryURL).scan()
 
         var result: [ApplicationPluginDescriptor] = []
-        for item in inventory where item.informationStatus == .complete {
+        for item in inventory {
             let identifier = item.identifier
             let plistURL = item.plistURL
             let dylibURL = item.dylibURL
@@ -69,13 +70,18 @@ public struct ApplicationPluginService {
             let record = loadOverride(identifier: identifier)
             let baselineData = record?.originalPlist ?? currentData
             guard let baselineBundles = bundles(from: baselineData) else { continue }
+            let executableNames = executables(from: baselineData) ?? []
+            let appExecutable = executableName(for: application)
             let isExclusive = baselineBundles.contains(application.bundleIdentifier)
+                || (appExecutable.map { executableNames.contains($0) } ?? false)
             let isExtended = record?.extendedBundleIdentifiers.contains(application.bundleIdentifier) ?? false
             guard isExclusive || isExtended else { continue }
 
             let currentBundles = Set(bundles(from: currentData) ?? [])
-            let managed = registry.containsNativeInstallation(identifier: identifier,
-                                            dylibPath: dylibURL.path, plistPath: plistURL.path)
+            let currentExecutables = Set(executables(from: currentData) ?? [])
+            // Association editability is based on the target application class,
+            // not on installation history or metadata completeness.
+            let managed = application.kind == .user
             let kind: PluginAssociationKind
             switch (isExclusive, isExtended) {
             case (true, true): kind = .exclusiveAndExtended
@@ -85,14 +91,13 @@ public struct ApplicationPluginService {
             result.append(ApplicationPluginDescriptor(identifier: identifier,
                                                        dylibURL: dylibURL,
                                                        plistURL: plistURL,
-                                                       isEnabledForApplication: currentBundles.contains(application.bundleIdentifier),
+                                                       isEnabledForApplication: currentBundles.contains(application.bundleIdentifier)
+                                                        || (appExecutable.map { currentExecutables.contains($0) } ?? false),
                                                        isFilterKitManaged: managed,
                                                        associationKind: kind,
                                                        displayName: item.displayName,
                                                        version: item.version,
                                                        author: item.author,
-                                                       fileSize: item.fileSize,
-                                                       informationStatus: item.informationStatus,
                                                        ownership: item.ownership,
                                                        dpkgPackage: item.dpkgPackage))
         }
@@ -110,12 +115,14 @@ public struct ApplicationPluginService {
         let currentData = try Data(contentsOf: plugin.plistURL)
         let record = loadOverride(identifier: plugin.identifier)
         let baselineData = record?.originalPlist ?? currentData
-        guard let exclusive = bundles(from: baselineData) else {
+        guard let exclusive = bundles(from: baselineData),
+              let executables = executables(from: baselineData) else {
             throw ApplicationPluginControlError.unsupportedFilter
         }
         return PluginAssociationSnapshot(
             exclusiveBundleIdentifiers: exclusive,
-            extendedBundleIdentifiers: (record?.extendedBundleIdentifiers ?? []).sorted()
+            extendedBundleIdentifiers: (record?.extendedBundleIdentifiers ?? []).sorted(),
+            exclusiveExecutableNames: executables
         )
     }
 
@@ -144,14 +151,19 @@ public struct ApplicationPluginService {
     public func setEnabled(_ enabled: Bool, plugin: ApplicationPluginDescriptor,
                            for application: ApplicationDescriptor) throws {
         try mutate(plugin: plugin.fileReference) { record, baselineBundles in
-            let isAssociated = baselineBundles.contains(application.bundleIdentifier)
-                || record.extendedBundleIdentifiers.contains(application.bundleIdentifier)
-            guard isAssociated else { throw ApplicationPluginControlError.unsupportedFilter }
-            if enabled {
-                record.disabledBundleIdentifiers.remove(application.bundleIdentifier)
-            } else {
-                record.disabledBundleIdentifiers.insert(application.bundleIdentifier)
+            if baselineBundles.contains(application.bundleIdentifier)
+                || record.extendedBundleIdentifiers.contains(application.bundleIdentifier) {
+                if enabled { record.disabledBundleIdentifiers.remove(application.bundleIdentifier) }
+                else { record.disabledBundleIdentifiers.insert(application.bundleIdentifier) }
+                return
             }
+            if let executable = executableName(for: application),
+               (executables(from: record.originalPlist) ?? []).contains(executable) {
+                if enabled { record.disabledExecutableNames.remove(executable) }
+                else { record.disabledExecutableNames.insert(executable) }
+                return
+            }
+            throw ApplicationPluginControlError.unsupportedFilter
         }
     }
 
@@ -197,6 +209,19 @@ public struct ApplicationPluginService {
         try data.write(to: overrideURL(identifier), options: .atomic)
     }
 
+    private func executables(from data: Data) -> [String]? {
+        guard let root = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
+              let filter = root["Filter"] as? [String: Any] else { return nil }
+        return filter["Executables"] as? [String] ?? []
+    }
+
+    private func executableName(for application: ApplicationDescriptor) -> String? {
+        let infoURL = application.bundleURL.appendingPathComponent("Info.plist")
+        guard let data = try? Data(contentsOf: infoURL),
+              let root = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any] else { return nil }
+        return root["CFBundleExecutable"] as? String
+    }
+
     private func bundles(from data: Data) -> [String]? {
         guard let root = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
               let filter = root["Filter"] as? [String: Any] else { return nil }
@@ -217,6 +242,8 @@ public struct ApplicationPluginService {
             ordered.append(bundleID)
         }
         filter["Bundles"] = ordered.filter { !record.disabledBundleIdentifiers.contains($0) }
+        let originalExecutables = filter["Executables"] as? [String] ?? []
+        filter["Executables"] = originalExecutables.filter { !record.disabledExecutableNames.contains($0) }
         root["Filter"] = filter
         return try PropertyListSerialization.data(fromPropertyList: root, format: .xml, options: 0)
     }

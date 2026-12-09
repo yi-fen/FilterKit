@@ -1,16 +1,5 @@
 import Foundation
 
-public struct DeployedFileOwnership: Sendable, Equatable {
-    public let uid: Int
-    public let gid: Int
-
-    public static func parse(_ output: String) -> DeployedFileOwnership? {
-        let fields = output.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: ":", omittingEmptySubsequences: false)
-        guard fields.count == 2, let uid = Int(fields[0]), let gid = Int(fields[1]) else { return nil }
-        return DeployedFileOwnership(uid: uid, gid: gid)
-    }
-}
-
 public struct FileDeployer {
     private let executor: RootCommandExecutor
     private let commands: SystemCommandProvider
@@ -20,7 +9,7 @@ public struct FileDeployer {
         self.commands = commands
     }
 
-    public func deploy(dylib: URL, plistData: Data, into directory: InjectionDirectory, allowReplacingExisting: Bool = false) throws -> [String] {
+    public func deploy(dylib: URL, plistData: Data, into directory: InjectionDirectory) throws -> [String] {
         let dylibName = dylib.lastPathComponent
         let pluginName = URL(fileURLWithPath: dylibName).deletingPathExtension().lastPathComponent
         let destinationDylib = URL(fileURLWithPath: directory.path).appendingPathComponent(dylibName)
@@ -51,23 +40,17 @@ public struct FileDeployer {
             throw PluginInstallError.commandFailed("当前 Bootstrap 缺少部署所需的 cmp/test 命令")
         }
 
-        // Existing files may only be replaced when the application layer has
-        // verified an exact, complete FilterKit Native receipt and DPKG ownership
-        // checks. A basename collision alone never grants replacement authority.
+        // The direct-file route never overwrites an existing plugin. DPKG ownership
+        // is identified separately from the package database before reaching here.
         let token = UUID().uuidString
         let stagingDylib = URL(fileURLWithPath: directory.path).appendingPathComponent(".\(dylibName).filterkit-\(token).tmp")
         let stagingPlist = URL(fileURLWithPath: directory.path).appendingPathComponent(".\(pluginName).plist.filterkit-\(token).tmp")
-        let backupDylib = URL(fileURLWithPath: directory.path).appendingPathComponent(".\(dylibName).filterkit-\(token).bak")
-        let backupPlist = URL(fileURLWithPath: directory.path).appendingPathComponent(".\(pluginName).plist.filterkit-\(token).bak")
         let localDylib = manager.temporaryDirectory.appendingPathComponent("\(token)-\(dylibName)")
         let localPlist = manager.temporaryDirectory.appendingPathComponent("\(token).plist")
-        var preserveBackupsForManualRecovery = false
         defer {
             try? manager.removeItem(at: localDylib)
             try? manager.removeItem(at: localPlist)
-            let temporaryPaths = [stagingDylib.path, stagingPlist.path]
-                + (preserveBackupsForManualRecovery ? [] : [backupDylib.path, backupPlist.path])
-            try? command("rm", ["-f"] + temporaryPaths)
+            try? command("rm", ["-f", stagingDylib.path, stagingPlist.path])
         }
 
         // Read security-scoped picker files in the app process; the privileged child
@@ -86,26 +69,13 @@ public struct FileDeployer {
             if status == 0 { existing.append(destination) }
             else if status != 1 { throw PluginInstallError.commandFailed("无法检查目标文件：\(destination)") }
         }
-        if !existing.isEmpty && !allowReplacingExisting {
-            throw PluginInstallError.destinationAlreadyExists(existing[0])
+        if let existingPath = existing.first {
+            throw PluginInstallError.destinationAlreadyExists(existingPath)
         }
 
-        // Keep the previous pair until the new pair has been published and verified.
-        // If either publish or verification fails, remove the new pair and restore
-        // every previous file that was moved aside.
-        var backedUpDylib = false
-        var backedUpPlist = false
         var publishedDylib = false
         var publishedPlist = false
         do {
-            if existing.contains(destinationDylib.path) {
-                try command("mv", [destinationDylib.path, backupDylib.path])
-                backedUpDylib = true
-            }
-            if existing.contains(destinationPlist.path) {
-                try command("mv", [destinationPlist.path, backupPlist.path])
-                backedUpPlist = true
-            }
             try command("mv", [stagingDylib.path, destinationDylib.path])
             publishedDylib = true
             try command("mv", [stagingPlist.path, destinationPlist.path])
@@ -115,29 +85,24 @@ public struct FileDeployer {
             try verifyPublishedFile(destinationDylib.path, executable: true)
             try verifyPublishedFile(destinationPlist.path, executable: false)
         } catch {
-            var rollbackErrors: [String] = []
-            if publishedDylib { do { try command("rm", ["-f", destinationDylib.path]) } catch { rollbackErrors.append(error.localizedDescription) } }
-            if publishedPlist { do { try command("rm", ["-f", destinationPlist.path]) } catch { rollbackErrors.append(error.localizedDescription) } }
-            if backedUpDylib { do { try command("mv", [backupDylib.path, destinationDylib.path]) } catch { rollbackErrors.append(error.localizedDescription) } }
-            if backedUpPlist { do { try command("mv", [backupPlist.path, destinationPlist.path]) } catch { rollbackErrors.append(error.localizedDescription) } }
-            if rollbackErrors.isEmpty { throw error }
-            preserveBackupsForManualRecovery = true
-            throw PluginInstallError.commandFailed("插件替换失败：\(error.localizedDescription)；恢复旧文件也失败：\(rollbackErrors.joined(separator: "；"))。旧文件备份已保留在 ElleKit 目录的 .filterkit-*.bak 文件中，请勿删除。")
+            var cleanupErrors: [String] = []
+            if publishedDylib { do { try command("rm", ["-f", destinationDylib.path]) } catch { cleanupErrors.append(error.localizedDescription) } }
+            if publishedPlist { do { try command("rm", ["-f", destinationPlist.path]) } catch { cleanupErrors.append(error.localizedDescription) } }
+            if cleanupErrors.isEmpty { throw error }
+            throw PluginInstallError.commandFailed("插件部署失败：\(error.localizedDescription)；清理新文件时发生错误：\(cleanupErrors.joined(separator: "；"))")
         }
-        // Verification succeeded; backups are no longer needed.
-        try command("rm", ["-f", backupDylib.path, backupPlist.path])
         return [destinationDylib.path, destinationPlist.path]
     }
 
     public func remove(installedPaths: [String], from directory: InjectionDirectory) throws {
         let root = URL(fileURLWithPath: directory.path).standardizedFileURL.path
         let paths = Array(Set(installedPaths)).sorted()
-        guard !paths.isEmpty else { throw PluginInstallError.commandFailed("安装记录没有可卸载文件") }
+        guard !paths.isEmpty else { throw PluginInstallError.commandFailed("没有可删除文件") }
         for path in paths {
             let url = URL(fileURLWithPath: path).standardizedFileURL
             guard url.deletingLastPathComponent().path == root,
                   url.pathExtension == "dylib" || url.pathExtension == "plist" else {
-                throw PluginInstallError.commandFailed("安装记录路径超出当前插件目录，拒绝删除：\(path)")
+                throw PluginInstallError.commandFailed("待删除路径超出当前插件目录，拒绝删除：\(path)")
             }
         }
         _ = try executor.verifyRootIdentity(using: commands.candidates(named: "id"))
@@ -145,7 +110,7 @@ public struct FileDeployer {
         guard !candidates.isEmpty else { throw PluginInstallError.commandFailed("当前环境未找到 rm") }
         let result = try executor.runCaptureFirstAvailable(candidates, arguments: ["-f"] + paths)
         guard result.0 == 0 else {
-            throw PluginInstallError.commandFailed("Native 插件文件删除失败（exit \(result.0)）：\(result.1.trimmingCharacters(in: .whitespacesAndNewlines))")
+            throw PluginInstallError.commandFailed("插件文件删除失败（exit \(result.0)）：\(result.1.trimmingCharacters(in: .whitespacesAndNewlines))")
         }
     }
 
@@ -156,44 +121,14 @@ public struct FileDeployer {
 
     private func verifyPublishedFile(_ path: String, executable: Bool) throws {
         let testCandidates = commands.candidates(named: "test")
-        let statCandidates = commands.candidates(named: "stat")
-        guard !testCandidates.isEmpty, !statCandidates.isEmpty else {
-            throw PluginInstallError.commandFailed("当前 Bootstrap 缺少 test/stat，无法验证部署结果")
+        guard !testCandidates.isEmpty else {
+            throw PluginInstallError.commandFailed("当前 Bootstrap 缺少 test，无法验证部署结果")
         }
         for flag in ["-f", "-r"] + (executable ? ["-x"] : []) {
             let status = try executor.runFirstAvailable(testCandidates, arguments: [flag, path])
             guard status == 0 else {
                 throw PluginInstallError.fileVerificationFailed("文件检查失败（test \(flag)）：\(path)")
             }
-        }
-        // Bootstrap stat implementations differ: GNU/coreutils and BusyBox use
-        // `-c`, while Darwin/BSD stat uses `-f`. Try the GNU form first (the
-        // Dopamine bootstrap commonly exposes this implementation), then the
-        // BSD form. Do not interpret a successful filesystem report as file
-        // ownership; only accept a strict numeric uid:gid pair.
-        let statArgumentSets = [
-            ["-c", "%u:%g", path],
-            ["-f", "%u:%g", path]
-        ]
-        var parsedOwnership: DeployedFileOwnership?
-        var ownershipDiagnostics: [String] = []
-        for arguments in statArgumentSets {
-            let result = try executor.runCaptureFirstAvailable(statCandidates, arguments: arguments)
-            let output = result.1.trimmingCharacters(in: .whitespacesAndNewlines)
-            if result.0 == 0, let parsed = DeployedFileOwnership.parse(output) {
-                parsedOwnership = parsed
-                break
-            }
-            if !output.isEmpty {
-                ownershipDiagnostics.append(output)
-            }
-        }
-        guard let owner = parsedOwnership else {
-            let diagnostic = ownershipDiagnostics.last ?? "stat 未返回可解析的 uid:gid"
-            throw PluginInstallError.fileVerificationFailed("无法读取文件所有者（已尝试 GNU/BSD stat 格式）：\(diagnostic)：\(path)")
-        }
-        guard owner.uid == 0, owner.gid == 0 else {
-            throw PluginInstallError.fileVerificationFailed("文件所有者不是 root:wheel（实际 uid:gid = \(owner.uid):\(owner.gid)）：\(path)")
         }
     }
 

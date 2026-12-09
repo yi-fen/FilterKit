@@ -2,137 +2,59 @@ import XCTest
 @testable import FilterKitCore
 
 final class PluginInventoryServiceTests: XCTestCase {
-    func testScansCurrentDylibPlistPairsAndReadsOptionalMetadata() throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: root) }
-
-        let dylib = root.appendingPathComponent("Example.dylib")
-        let plist = root.appendingPathComponent("Example.plist")
-        try Data([0x4d, 0x5a]).write(to: dylib)
-        let object: [String: Any] = [
-            "Name": "Example Tweak",
-            "Version": "1.2.3",
-            "Author": "FilterKit Test",
-            "Filter": ["Bundles": ["com.example.app"]]
-        ]
-        try PropertyListSerialization.data(fromPropertyList: object, format: .xml, options: 0).write(to: plist)
-
-        let service = PluginInventoryService(injectionDirectoryURL: root)
-        let result = try service.scan()
-        XCTAssertEqual(result.count, 1)
-        XCTAssertEqual(result[0].identifier, "Example")
-        XCTAssertEqual(result[0].displayName, "Example Tweak")
-        XCTAssertEqual(result[0].version, "1.2.3")
-        XCTAssertEqual(result[0].author, "FilterKit Test")
-        XCTAssertEqual(result[0].dylibURL, dylib)
-        XCTAssertEqual(result[0].plistURL, plist)
-    }
-
-    func testSurfacesUnpairedAndInvalidDylibsWithInformationStatus() throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: root) }
-
-        try Data([0x4d, 0x5a]).write(to: root.appendingPathComponent("Unpaired.dylib"))
-        try PropertyListSerialization.data(fromPropertyList: ["Name": "Invalid"], format: .xml, options: 0)
-            .write(to: root.appendingPathComponent("Invalid.plist"))
-        try Data([0x4d, 0x5a]).write(to: root.appendingPathComponent("Invalid.dylib"))
-
-        let result = try PluginInventoryService(injectionDirectoryURL: root).scan()
-        XCTAssertEqual(result.count, 2)
-        XCTAssertEqual(result.first(where: { $0.identifier == "Unpaired" })?.informationStatus, .autoCompletable)
-        XCTAssertEqual(result.first(where: { $0.identifier == "Invalid" })?.informationStatus, .invalid)
-        XCTAssertEqual(result.first(where: { $0.identifier == "Invalid" })?.ownership, .externalOrUnknown)
-    }
-
-    func testScansPlistOnlyArtifactAsMissingDylibDiagnostic() throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: root) }
-        let plist = root.appendingPathComponent("OnlyMetadata.plist")
-        let data = try PropertyListSerialization.data(fromPropertyList: ["Filter": ["Bundles": ["com.example.app"]]], format: .xml, options: 0)
-        try data.write(to: plist)
-        let result = try PluginInventoryService(injectionDirectoryURL: root).scan()
-        XCTAssertEqual(result.count, 1)
-        XCTAssertEqual(result[0].identifier, "OnlyMetadata")
-        XCTAssertEqual(result[0].informationStatus, .missingDylib)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: result[0].dylibURL.path))
-    }
-
-    func testScannerPairsMultiDotBasenamesUsingOnlyFinalExtension() throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: root) }
-        let dylib = root.appendingPathComponent("Example.Helper.dylib")
-        let plist = root.appendingPathComponent("Example.Helper.plist")
-        try Data([0x4d, 0x5a]).write(to: dylib)
-        let data = try PropertyListSerialization.data(fromPropertyList: ["Filter": ["Bundles": ["com.example.app"]]], format: .xml, options: 0)
-        try data.write(to: plist)
-        let result = try PluginInventoryService(injectionDirectoryURL: root).scan()
-        XCTAssertEqual(result.map(\.identifier), ["Example.Helper"])
-        XCTAssertEqual(result[0].informationStatus, .complete)
-    }
-
-    func testMalformedFilterFieldTypesAreNotMarkedComplete() throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: root) }
-        try Data([0x4d, 0x5a]).write(to: root.appendingPathComponent("BadFilter.dylib"))
-        let data = try PropertyListSerialization.data(fromPropertyList: ["Filter": ["Bundles": "not-an-array"]], format: .xml, options: 0)
-        try data.write(to: root.appendingPathComponent("BadFilter.plist"))
-        let result = try PluginInventoryService(injectionDirectoryURL: root).scan()
-        XCTAssertEqual(result.first?.informationStatus, .invalid)
-    }
-
-    func testFilterWithoutBundlesCanStillHaveExtensionAssociation() throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        let state = root.appendingPathComponent("state", isDirectory: true)
-        let injection = root.appendingPathComponent("TweakInject", isDirectory: true)
+    func testChoicyStylePlistDrivenPairingAndPackageMetadataFallback() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let injection = root.appendingPathComponent("usr/lib/TweakInject")
+        let database = root.appendingPathComponent("dpkg")
+        let info = database.appendingPathComponent("info")
         try FileManager.default.createDirectory(at: injection, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: info, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
 
-        let dylib = injection.appendingPathComponent("ExecutableOnly.dylib")
-        let plist = injection.appendingPathComponent("ExecutableOnly.plist")
-        try Data([0x4d, 0x5a]).write(to: dylib)
-        let original = try PropertyListSerialization.data(
-            fromPropertyList: ["Filter": ["Executables": ["SpringBoard"]]], format: .xml, options: 0)
-        try original.write(to: plist)
+        try Data([1, 2, 3]).write(to: injection.appendingPathComponent("Packaged.dylib"))
+        try PropertyListSerialization.data(fromPropertyList: ["Filter": ["Bundles": ["com.example.app"]]], format: .xml, options: 0)
+            .write(to: injection.appendingPathComponent("Packaged.plist"))
+        try Data([2, 3, 4]).write(to: injection.appendingPathComponent("PackagedSecond.dylib"))
+        try PropertyListSerialization.data(fromPropertyList: ["Filter": ["Bundles": ["com.example.app"]]], format: .xml, options: 0)
+            .write(to: injection.appendingPathComponent("PackagedSecond.plist"))
+        try Data([4, 5, 6]).write(to: injection.appendingPathComponent("Orphan.dylib"))
+        try Data([7, 8, 9]).write(to: injection.appendingPathComponent("Local.dylib"))
+        try PropertyListSerialization.data(fromPropertyList: ["Name": "Local Plugin", "Version": "3.2", "Author": "Local Author", "Filter": ["Bundles": ["com.example.app"]]], format: .xml, options: 0)
+            .write(to: injection.appendingPathComponent("Local.plist"))
+        try PropertyListSerialization.data(fromPropertyList: ["Filter": ["Bundles": ["com.example.app"]]], format: .xml, options: 0)
+            .write(to: injection.appendingPathComponent("PlistOnly.plist"))
 
-        let registry = ManagedPluginRegistry(fileURL: root.appendingPathComponent("managed.json"))
-        try registry.registerInstallation(PluginInstallationRecord(identifier: "ExecutableOnly", installedPaths: [dylib.path, plist.path]))
-        let service = ApplicationPluginService(registry: registry, stateDirectory: state, injectionDirectoryURL: injection)
-        let app = ApplicationDescriptor(bundleIdentifier: "com.example.extra", displayName: "Extra",
-                                        bundleURL: URL(fileURLWithPath: "/Applications/Extra.app"), kind: .user)
-        let reference = PluginFileReference(identifier: "ExecutableOnly", dylibURL: dylib,
-                                            plistURL: plist, isFilterKitManaged: true)
-        try service.setExtendedAssociation(true, plugin: reference, for: app)
-        XCTAssertEqual(try service.plugins(for: app).map(\.identifier), ["ExecutableOnly"])
-        let rootObject = try XCTUnwrap(PropertyListSerialization.propertyList(from: Data(contentsOf: plist), options: [], format: nil) as? [String: Any])
-        let filter = try XCTUnwrap(rootObject["Filter"] as? [String: Any])
-        XCTAssertEqual(filter["Executables"] as? [String], ["SpringBoard"])
-        XCTAssertEqual(filter["Bundles"] as? [String], ["com.example.extra"])
+        try "Package: tweak.packaged\nName: Package Display Name\nVersion: 8.1\nAuthor: Package Author\nStatus: install ok installed\n\n"
+            .write(to: database.appendingPathComponent("status"), atomically: true, encoding: .utf8)
+        try "/var/jb/usr/lib/TweakInject/Packaged.dylib\n/var/jb/usr/lib/TweakInject/PackagedSecond.dylib\n".write(to: info.appendingPathComponent("tweak.packaged.list"), atomically: true, encoding: .utf8)
+
+        let index = DPKGPackageDatabaseIndex(databaseURL: database)
+        let result = try PluginInventoryService(injectionDirectoryURL: injection, dpkgIndex: index).scan()
+        XCTAssertEqual(result.map(\.identifier), ["Local", "Packaged", "PackagedSecond"])
+        let packaged = try XCTUnwrap(result.first { $0.identifier == "Packaged" })
+        XCTAssertEqual(packaged.displayName, "Package Display Name")
+        XCTAssertEqual(packaged.version, "8.1")
+        XCTAssertEqual(packaged.author, "Package Author")
+        XCTAssertEqual(packaged.ownership, .dpkg)
+        XCTAssertEqual(packaged.dpkgPackage?.identifier, "tweak.packaged")
+        let second = try XCTUnwrap(result.first { $0.identifier == "PackagedSecond" })
+        XCTAssertEqual(second.dpkgPackage?.identifier, "tweak.packaged")
+        let local = try XCTUnwrap(result.first { $0.identifier == "Local" })
+        XCTAssertEqual(local.displayName, "Local Plugin")
+        XCTAssertEqual(local.version, "3.2")
+        XCTAssertEqual(local.author, "Local Author")
+        XCTAssertEqual(local.ownership, .filterKit)
     }
-}
 
-
-final class PluginInstallationRecordTests: XCTestCase {
-    func testNativeInstallationReceiptPersistsOnlyOwnershipProofAndExactPaths() throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let registry = ManagedPluginRegistry(fileURL: directory.appendingPathComponent("managed.json"))
-        let paths = ["/var/jb/usr/lib/TweakInject/tweak.example.dylib",
-                     "/var/jb/usr/lib/TweakInject/tweak.example.plist"]
-        let record = PluginInstallationRecord(identifier: "tweak.example", installedPaths: paths)
-        try registry.registerInstallation(record)
-        let restored = try XCTUnwrap(registry.installationRecord(identifier: "tweak.example"))
-        XCTAssertEqual(restored.backend, .native)
-        XCTAssertEqual(restored.ownership, .filterKit)
-        XCTAssertEqual(restored.installedPaths, paths)
-        XCTAssertTrue(registry.containsNativeInstallation(identifier: "tweak.example",
-            dylibPath: paths[0], plistPath: paths[1]))
-        XCTAssertFalse(registry.containsNativeInstallation(identifier: "tweak.example",
-            dylibPath: paths[0], plistPath: "/different/path.plist"))
+    func testMetadataFailureDoesNotHideAValidPairedPlugin() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try Data([1]).write(to: root.appendingPathComponent("Visible.dylib"))
+        try Data("not a plist".utf8).write(to: root.appendingPathComponent("Visible.plist"))
+        let result = try PluginInventoryService(injectionDirectoryURL: root).scan()
+        XCTAssertEqual(result.count, 1)
+        XCTAssertEqual(result.first?.displayName, "Visible")
+        XCTAssertEqual(result.first?.ownership, .filterKit)
     }
 }

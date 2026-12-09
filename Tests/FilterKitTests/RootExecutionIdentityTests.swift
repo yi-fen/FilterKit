@@ -22,17 +22,3 @@ final class RootExecutionIdentityTests: XCTestCase {
     }
 }
 
-final class DeployedFileOwnershipTests: XCTestCase {
-    func testParsesRootWheelOwnership() {
-        XCTAssertEqual(DeployedFileOwnership.parse("0:0\n"), DeployedFileOwnership(uid: 0, gid: 0))
-    }
-
-    func testRejectsNonRootOwnership() {
-        XCTAssertNotEqual(DeployedFileOwnership.parse("501:501"), DeployedFileOwnership(uid: 0, gid: 0))
-    }
-
-    func testRejectsMalformedOwnership() {
-        XCTAssertNil(DeployedFileOwnership.parse("root:wheel"))
-        XCTAssertNil(DeployedFileOwnership.parse("0:"))
-    }
-}

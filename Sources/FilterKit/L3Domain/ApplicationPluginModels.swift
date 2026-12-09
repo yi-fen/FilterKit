@@ -35,8 +35,6 @@ public struct ApplicationPluginDescriptor: Identifiable, Sendable, Equatable {
     public let displayName: String
     public let version: String?
     public let author: String?
-    public let fileSize: Int64
-    public let informationStatus: PluginInformationStatus
     public let ownership: PluginOwnership
     public let dpkgPackage: DPKGPackageMetadata?
 
@@ -50,8 +48,7 @@ public struct ApplicationPluginDescriptor: Identifiable, Sendable, Equatable {
                 isEnabledForApplication: Bool, isFilterKitManaged: Bool,
                 associationKind: PluginAssociationKind = .exclusive,
                 displayName: String? = nil, version: String? = nil, author: String? = nil,
-                fileSize: Int64 = 0, informationStatus: PluginInformationStatus = .complete,
-                ownership: PluginOwnership? = nil, dpkgPackage: DPKGPackageMetadata? = nil) {
+                ownership: PluginOwnership = .filterKit, dpkgPackage: DPKGPackageMetadata? = nil) {
         self.identifier = identifier
         self.dylibURL = dylibURL
         self.plistURL = plistURL
@@ -61,9 +58,7 @@ public struct ApplicationPluginDescriptor: Identifiable, Sendable, Equatable {
         self.displayName = displayName ?? identifier
         self.version = version
         self.author = author
-        self.fileSize = fileSize
-        self.informationStatus = informationStatus
-        self.ownership = ownership ?? (isFilterKitManaged ? .filterKit : .externalOrUnknown)
+        self.ownership = ownership
         self.dpkgPackage = dpkgPackage
     }
 }
@@ -71,6 +66,7 @@ public struct ApplicationPluginDescriptor: Identifiable, Sendable, Equatable {
 public struct PluginAssociationSnapshot: Sendable, Equatable {
     public let exclusiveBundleIdentifiers: [String]
     public let extendedBundleIdentifiers: [String]
+    public let exclusiveExecutableNames: [String]
 
     public var allBundleIdentifiers: [String] {
         var result = exclusiveBundleIdentifiers
@@ -80,9 +76,11 @@ public struct PluginAssociationSnapshot: Sendable, Equatable {
         return result
     }
 
-    public init(exclusiveBundleIdentifiers: [String], extendedBundleIdentifiers: [String]) {
+    public init(exclusiveBundleIdentifiers: [String], extendedBundleIdentifiers: [String],
+                exclusiveExecutableNames: [String] = []) {
         self.exclusiveBundleIdentifiers = exclusiveBundleIdentifiers
         self.extendedBundleIdentifiers = extendedBundleIdentifiers
+        self.exclusiveExecutableNames = exclusiveExecutableNames
     }
 }
 
