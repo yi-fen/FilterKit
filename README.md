@@ -23,3 +23,6 @@
 ## 在线构建
 
 GitHub Actions 支持分别构建 Rootless 与 roothide DEB：Rootless 使用官方 Theos，roothide 使用 roothide/Theos；Rootful 不在支持范围内。构建方式与签名边界见 `Documentation/0.0.17-在线构建与Rootless-roothide-DEB流程.md`。
+
+
+构建工作流已调整为两个直接、独立的 Job：`build-rootless` 与 `build-roothide`。根据 workflow_dispatch 输入条件启用，不再设置 `select-targets` 前置 Job，也不再动态生成 matrix。两 Job 复用同一 composite action 的步骤，但分别安装和使用匹配的 Theos。
