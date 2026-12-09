@@ -123,7 +123,7 @@ private struct PluginInventoryRow: View {
                 .foregroundStyle(.tertiary)
                 Text(informationStatusLabel(plugin.informationStatus))
                     .font(.caption2)
-                    .foregroundStyle(plugin.informationStatus == .complete ? .secondary : .orange)
+                    .foregroundStyle(plugin.informationStatus == .complete ? Color.secondary : Color.orange)
                 if let author = plugin.author, !author.isEmpty {
                     Text(author).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
                 }
