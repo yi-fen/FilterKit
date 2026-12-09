@@ -4,18 +4,21 @@ import UIKit
 
 @MainActor
 private final class PluginListModel: ObservableObject {
-    @Published private(set) var plugins: [PluginInventoryItem] = []
+    @Published private(set) var groups: [PluginInventoryGroup] = []
     @Published private(set) var isLoading = false
     @Published private(set) var errorMessage = ""
     @Published var searchText = ""
 
-    var filteredPlugins: [PluginInventoryItem] {
+    var filteredGroups: [PluginInventoryGroup] {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty else { return plugins }
-        return plugins.filter {
-            $0.displayName.localizedStandardContains(query)
-                || $0.identifier.localizedStandardContains(query)
-                || $0.author?.localizedStandardContains(query) == true
+        guard !query.isEmpty else { return groups }
+        return groups.compactMap { group in
+            let matches = group.title.localizedStandardContains(query)
+                || group.package?.identifier.localizedStandardContains(query) == true
+            let components = group.components.filter { $0.displayName.localizedStandardContains(query)
+                || $0.identifier.localizedStandardContains(query) || $0.author?.localizedStandardContains(query) == true }
+            guard matches || !components.isEmpty else { return nil }
+            return PluginInventoryGroup(id: group.id, title: group.title, kind: group.kind, package: group.package, components: matches ? group.components : components)
         }
     }
 
@@ -25,9 +28,9 @@ private final class PluginListModel: ObservableObject {
         defer { isLoading = false }
         do {
             let result = try await Task.detached(priority: .userInitiated) {
-                try PluginInventoryService().scan()
+                try PluginInventoryService().scanGroups()
             }.value
-            plugins = result
+            groups = result
             errorMessage = ""
         } catch {
             errorMessage = error.localizedDescription
@@ -43,7 +46,7 @@ public struct PluginsView: View {
     public var body: some View {
         NavigationView {
             List {
-                if model.filteredPlugins.isEmpty {
+                if model.filteredGroups.isEmpty {
                     if model.isLoading {
                         HStack(spacing: 10) {
                             ProgressView()
@@ -67,13 +70,20 @@ public struct PluginsView: View {
                         .padding(.vertical, 32)
                     }
                 } else {
-                    ForEach(model.filteredPlugins) { plugin in
-                        NavigationLink {
-                            PluginDetailView(plugin: plugin) {
-                                Task { await model.reload() }
+                    ForEach(model.filteredGroups) { group in
+                        Section {
+                            ForEach(group.components) { plugin in
+                                NavigationLink {
+                                    PluginDetailView(plugin: plugin) { Task { await model.reload() } }
+                                } label: { PluginInventoryRow(plugin: plugin) }
                             }
-                        } label: {
-                            PluginInventoryRow(plugin: plugin)
+                        } header: {
+                            HStack {
+                                Text(group.title)
+                                Spacer()
+                                if group.kind == .dpkgPackage { Text("\(group.components.count) 个组件") }
+                                Text(group.kind == .dpkgPackage ? "DPKG" : (group.kind == .native ? "Native" : "External"))
+                            }
                         }
                     }
                 }
@@ -115,15 +125,10 @@ private struct PluginInventoryRow: View {
                 Text(plugin.displayName).font(.body).foregroundStyle(.primary).lineLimit(1)
                 Text(plugin.identifier).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 HStack(spacing: 8) {
-                    Text(ByteCountFormatter.string(fromByteCount: plugin.fileSize, countStyle: .file))
                     if let version = plugin.version { Text("v\(version)") }
-                    Text(ownershipLabel(plugin.ownership))
                 }
                 .font(.caption2)
                 .foregroundStyle(.tertiary)
-                Text(informationStatusLabel(plugin.informationStatus))
-                    .font(.caption2)
-                    .foregroundStyle(plugin.informationStatus == .complete ? Color.secondary : Color.orange)
                 if let author = plugin.author, !author.isEmpty {
                     Text(author).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
                 }
@@ -132,23 +137,7 @@ private struct PluginInventoryRow: View {
         .padding(.vertical, 5)
     }
 
-    private func ownershipLabel(_ ownership: PluginOwnership) -> String {
-        switch ownership {
-        case .filterKit: return "FilterKit 管理"
-        case .dpkg: return "DPKG 管理"
-        case .externalOrUnknown: return "外部 / 归属待识别"
-        }
-    }
 
-    private func informationStatusLabel(_ status: PluginInformationStatus) -> String {
-        switch status {
-        case .complete: return "注入信息完整"
-        case .autoCompletable: return "缺少 plist · 可补全（部署时）"
-        case .invalid: return "注入信息无效 · 待处理"
-        case .missingDylib: return "缺少 dylib · 无法加载"
-        case .unknown: return "安装信息未知"
-        }
-    }
 }
 
 @MainActor
@@ -223,21 +212,12 @@ private struct PluginDetailView: View {
         List {
             Section("插件信息") {
                 detailValue("名称", plugin.displayName)
-                detailValue("文件名", plugin.identifier)
-                detailValue("大小", ByteCountFormatter.string(fromByteCount: plugin.fileSize, countStyle: .file))
                 if let version = plugin.version { detailValue("版本", version) }
                 if let author = plugin.author { detailValue("作者", author) }
-                if let modifiedAt = plugin.modifiedAt {
-                    detailValue("修改时间", DateFormatter.localizedString(from: modifiedAt, dateStyle: .medium, timeStyle: .short))
-                }
-                detailValue("文件归属", ownershipLabel(plugin.ownership))
                 if let package = plugin.dpkgPackage {
                     detailValue("DPKG 包", package.identifier)
                     if let version = package.version { detailValue("包版本", version) }
                 }
-                detailValue("注入信息", informationStatusLabel(plugin.informationStatus))
-                detailValue("Dylib", plugin.dylibURL.lastPathComponent)
-                detailValue("Plist", plugin.plistURL.lastPathComponent + (plugin.informationStatus == .autoCompletable ? "（缺失）" : ""))
             }
 
             Section {
@@ -256,7 +236,7 @@ private struct PluginDetailView: View {
                         Label("添加扩展关联", systemImage: "plus.circle")
                     }
                 } else {
-                    Text("该插件当前不属于 FilterKit 可写入的文件，或文件归属尚未确认；关联配置只读。")
+                    Text("该插件当前由系统软件包或外部管理；扩展关联配置只读。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
             } header: {
@@ -350,24 +330,6 @@ private struct PluginDetailView: View {
         .task { await model.reload() }
     }
 
-    private func ownershipLabel(_ ownership: PluginOwnership) -> String {
-        switch ownership {
-        case .filterKit: return "FilterKit"
-        case .dpkg: return "DPKG"
-        case .externalOrUnknown: return "外部 / 未知"
-        }
-    }
-
-    private func informationStatusLabel(_ status: PluginInformationStatus) -> String {
-        switch status {
-        case .complete: return "完整"
-        case .autoCompletable: return "可补全（尚未生成）"
-        case .invalid: return "无效 / 需要处理"
-        case .missingDylib: return "缺少 dylib / 无法加载"
-        case .unknown: return "安装信息未知"
-        }
-    }
-
     private func detailValue(_ title: String, _ value: String) -> some View {
         HStack(alignment: .firstTextBaseline) {
             Text(title).foregroundStyle(.secondary)
@@ -397,13 +359,6 @@ private struct PluginDetailView: View {
         .padding(.vertical, 3)
     }
 
-    private func associationBadge(_ title: String) -> some View {
-        Text(title)
-            .font(.caption2)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 3)
-            .background(Color(uiColor: .tertiarySystemFill))
-            .clipShape(Capsule())
-    }
+
 }
 #endif

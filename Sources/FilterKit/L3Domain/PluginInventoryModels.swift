@@ -13,11 +13,16 @@ public enum PluginInformationStatus: String, Sendable, Equatable, Codable {
 /// File ownership is not inferred merely from the absence of a FilterKit registry entry.
 public struct DPKGPackageMetadata: Sendable, Equatable, Codable {
     public let identifier: String
+    public let name: String?
     public let version: String?
+    public let architecture: String?
 
-    public init(identifier: String, version: String? = nil) {
+    public init(identifier: String, name: String? = nil, version: String? = nil,
+                architecture: String? = nil) {
         self.identifier = identifier
+        self.name = name
         self.version = version
+        self.architecture = architecture
     }
 }
 
@@ -27,49 +32,30 @@ public enum PluginOwnership: String, Sendable, Equatable, Codable {
     case externalOrUnknown
 }
 
-/// Where the user supplied the package. This is provenance only; it never decides
-/// which backend owns installation or removal.
-public enum PluginInstallationSource: String, Sendable, Equatable, Codable {
-    case applicationsManual
-    case pluginSources
-    case unknown
-}
-
 public enum PluginInstallationBackend: String, Sendable, Equatable, Codable {
     case native
+    // Decode-only compatibility for records written by 0.0.18 and earlier.
     case dpkg
     case unknown
 }
 
-public enum PluginInstallationRecordState: String, Sendable, Equatable, Codable {
-    case complete
-    case partial
-}
-
-/// Durable receipt of the operation that actually installed the files.
-/// Information completeness and ownership are intentionally independent.
+/// Durable proof that FilterKit Native deployed this exact pair. It deliberately
+/// contains no acquisition-entry, manual-injection, DEB-completeness, or UI status.
+/// DPKG ownership is always resolved from the live package database.
 public struct PluginInstallationRecord: Sendable, Equatable, Codable {
     public let identifier: String
-    public let source: PluginInstallationSource
-    public let inputKind: PluginInputKind
-    public let informationStatus: PluginInformationStatus
     public let backend: PluginInstallationBackend
     public let ownership: PluginOwnership
-    public let recordState: PluginInstallationRecordState
-    public let packageIdentifier: String?
-    public let packageVersion: String?
     public let installedPaths: [String]
     public let installedAt: Date
 
-    public init(identifier: String, source: PluginInstallationSource, inputKind: PluginInputKind,
-                informationStatus: PluginInformationStatus, backend: PluginInstallationBackend,
-                ownership: PluginOwnership, recordState: PluginInstallationRecordState = .complete,
-                packageIdentifier: String? = nil, packageVersion: String? = nil,
-                installedPaths: [String] = [], installedAt: Date = Date()) {
-        self.identifier = identifier; self.source = source; self.inputKind = inputKind
-        self.informationStatus = informationStatus; self.backend = backend; self.ownership = ownership
-        self.recordState = recordState; self.packageIdentifier = packageIdentifier
-        self.packageVersion = packageVersion; self.installedPaths = installedPaths
+    public init(identifier: String, backend: PluginInstallationBackend = .native,
+                ownership: PluginOwnership = .filterKit, installedPaths: [String],
+                installedAt: Date = Date()) {
+        self.identifier = identifier
+        self.backend = backend
+        self.ownership = ownership
+        self.installedPaths = installedPaths
         self.installedAt = installedAt
     }
 }
@@ -123,5 +109,35 @@ public enum PluginInventoryError: Error, LocalizedError, Sendable {
         case .injectionDirectoryUnavailable: return "无法确定当前 ElleKit 插件目录。"
         case .directoryUnreadable(let reason): return "无法读取插件目录：\(reason)"
         }
+    }
+}
+
+/// A presentation-level inventory entity. DPKG components are grouped under one
+/// package identity; Native and external components remain independent entries.
+public struct PluginInventoryGroup: Identifiable, Sendable, Equatable {
+    public enum Kind: String, Sendable { case dpkgPackage, native, external }
+    public let id: String
+    public let title: String
+    public let kind: Kind
+    public let package: DPKGPackageMetadata?
+    public let components: [PluginInventoryItem]
+
+    public init(id: String, title: String, kind: Kind, package: DPKGPackageMetadata? = nil, components: [PluginInventoryItem]) {
+        self.id = id; self.title = title; self.kind = kind; self.package = package; self.components = components
+    }
+
+    public static func grouped(_ items: [PluginInventoryItem]) -> [PluginInventoryGroup] {
+        let packageBuckets = Dictionary(grouping: items.filter { $0.ownership == .dpkg && $0.dpkgPackage != nil }) { $0.dpkgPackage!.identifier }
+        var result: [PluginInventoryGroup] = packageBuckets.keys.sorted().compactMap { packageID in
+            guard let components = packageBuckets[packageID], let package = components.first?.dpkgPackage else { return nil }
+            let title = package.name.flatMap { $0.isEmpty ? nil : $0 } ?? packageID
+            return PluginInventoryGroup(id: "dpkg:\(packageID)", title: title, kind: .dpkgPackage, package: package,
+                components: components.sorted { $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending })
+        }
+        for item in items where item.ownership != .dpkg || item.dpkgPackage == nil {
+            let kind: Kind = item.ownership == .filterKit && item.dpkgPackage == nil ? .native : .external
+            result.append(PluginInventoryGroup(id: "\(kind.rawValue):\(item.identifier)", title: item.displayName, kind: kind, components: [item]))
+        }
+        return result.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
     }
 }

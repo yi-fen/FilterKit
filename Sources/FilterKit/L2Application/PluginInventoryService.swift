@@ -16,13 +16,23 @@ public struct PluginInventoryService {
         self.injectionDirectoryURL = injectionDirectoryURL
     }
 
+    /// Scans file artifacts first, resolves package ownership independently, then
+    /// folds all components owned by the same Debian package into one entity.
+    public func scanGroups() throws -> [PluginInventoryGroup] {
+        PluginInventoryGroup.grouped(try scan())
+    }
+
     public func scan() throws -> [PluginInventoryItem] {
         let directory: URL
+        let logicalInjectionDirectory: String
         if let injectionDirectoryURL {
             directory = injectionDirectoryURL
+            logicalInjectionDirectory = "/usr/lib/TweakInject"
         } else {
             do {
-                directory = URL(fileURLWithPath: try paths.resolve().path, isDirectory: true)
+                let resolved = try paths.resolve()
+                directory = URL(fileURLWithPath: resolved.path, isDirectory: true)
+                logicalInjectionDirectory = resolved.logicalPath
             } catch {
                 throw PluginInventoryError.injectionDirectoryUnavailable
             }
@@ -55,13 +65,8 @@ public struct PluginInventoryService {
         }
 
         let allArtifactPaths = artifacts.values.flatMap { pair in [pair.dylib?.path, pair.plist?.path].compactMap { $0 } }
-        let dpkgOwners = DPKGPackageOwnershipResolver().packagesOwning(paths: allArtifactPaths)
-
-        let installationRecords = registry.allInstallationRecords()
-        let recordedDPKGPaths = Dictionary(installationRecords
-            .filter { $0.ownership == .dpkg }
-            .flatMap { record in record.installedPaths.map { ($0, record) } },
-            uniquingKeysWith: { first, _ in first })
+        let dpkgOwners = DPKGPackageOwnershipResolver(databaseIndex: .init(
+            logicalTweakDirectory: logicalInjectionDirectory)).packagesOwning(paths: allArtifactPaths)
 
         var result: [PluginInventoryItem] = []
         result.reserveCapacity(artifacts.count)
@@ -85,18 +90,22 @@ public struct PluginInventoryService {
             let metadataURL = pair.dylib ?? pair.plist!
             let values = try? metadataURL.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
             let size = Int64(values?.fileSize ?? 0)
-            let isManaged = pair.dylib != nil && (
-                registry.contains(identifier: identifier, dylibPath: dylib.path, plistPath: plist.path)
-                || registry.containsNativeInstallation(identifier: identifier, dylibPath: dylib.path, plistPath: plist.path)
-            )
-            let recordedDPKG = recordedDPKGPaths[dylib.path] ?? recordedDPKGPaths[plist.path]
-            let dpkgPackage = dpkgOwners[dylib.path] ?? dpkgOwners[plist.path]
-                ?? recordedDPKG.flatMap { record in
-                    guard let identifier = record.packageIdentifier else { return nil }
-                    return DPKGPackageMetadata(identifier: identifier, version: record.packageVersion)
-                }
-            // Real DPKG ownership always wins over a stale native registry entry.
-            let ownership: PluginOwnership = dpkgPackage != nil ? .dpkg : (isManaged ? .filterKit : .externalOrUnknown)
+            let isManaged = pair.dylib != nil && registry.containsNativeInstallation(
+                identifier: identifier, dylibPath: dylib.path, plistPath: plist.path)
+            // The live DPKG database is authoritative. dpkg-query is only the
+            // resolver's fallback when the .list path representation differs.
+            let dylibOwner = pair.dylib.flatMap { dpkgOwners[$0.path] }
+            let plistOwner = pair.plist.flatMap { dpkgOwners[$0.path] }
+            // Conflicting ownership between the two halves is ambiguous; never
+            // guess which package controls this logical plugin.
+            let dpkgPackage: DPKGPackageMetadata?
+            if let dylibOwner, let plistOwner, dylibOwner.identifier != plistOwner.identifier {
+                dpkgPackage = nil
+            } else {
+                dpkgPackage = dylibOwner ?? plistOwner
+            }
+            // Real, consistent DPKG ownership always wins over a stale Native receipt.
+            let ownership: PluginOwnership = dpkgPackage != nil ? .dpkg : (isManaged && dylibOwner == nil && plistOwner == nil ? .filterKit : .externalOrUnknown)
             result.append(PluginInventoryItem(
                 identifier: identifier,
                 displayName: parsed?.name ?? identifier,

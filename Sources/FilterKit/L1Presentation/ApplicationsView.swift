@@ -215,7 +215,7 @@ public struct ApplicationsView: View {
         installationMessage = "正在识别并处理 \(selectedURLs.count) 个文件…"
 
         Task.detached(priority: .userInitiated) {
-            let results = PluginInstallationService().install(selectedURLs, targetBundleIdentifier: targetBundleIdentifier, source: .applicationsManual)
+            let results = PluginInstallationService().install(selectedURLs, targetBundleIdentifier: targetBundleIdentifier)
             for (url, scoped) in scopedURLs where scoped { url.stopAccessingSecurityScopedResource() }
             let output = results.map { result in
                 let status = result.status == .failed ? "失败" : (result.status == .deployed ? "文件已部署·等待目标应用重新启动（尚未确认运行时加载）" : "已安装")
@@ -399,8 +399,7 @@ private struct ApplicationDetailView: View {
         Task.detached(priority: .userInitiated) {
             let results = PluginInstallationService().install(
                 scopedURLs.map(\.0),
-                targetBundleIdentifier: targetBundleIdentifier,
-                source: .applicationsManual
+                targetBundleIdentifier: targetBundleIdentifier
             )
             for (url, scoped) in scopedURLs where scoped {
                 url.stopAccessingSecurityScopedResource()

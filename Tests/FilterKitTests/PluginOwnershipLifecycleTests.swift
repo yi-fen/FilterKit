@@ -15,12 +15,10 @@ final class PluginOwnershipLifecycleTests: XCTestCase {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let registry = ManagedPluginRegistry(fileURL: root.appendingPathComponent("managed.json"))
-        let old = PluginInstallationRecord(identifier: "demo", source: .applicationsManual,
-            inputKind: .dylib, informationStatus: .complete, backend: .native,
-            ownership: .filterKit, installedPaths: ["/old/demo.dylib", "/old/demo.plist"])
-        let current = PluginInstallationRecord(identifier: "demo", source: .applicationsManual,
-            inputKind: .dylib, informationStatus: .complete, backend: .native,
-            ownership: .filterKit, installedPaths: ["/new/demo.dylib", "/new/demo.plist"])
+        let old = PluginInstallationRecord(identifier: "demo",
+            installedPaths: ["/old/demo.dylib", "/old/demo.plist"])
+        let current = PluginInstallationRecord(identifier: "demo",
+            installedPaths: ["/new/demo.dylib", "/new/demo.plist"])
         try registry.registerInstallation(old)
         try registry.registerInstallation(current)
         XCTAssertEqual(registry.allInstallationRecords().count, 1)
@@ -32,6 +30,19 @@ final class PluginOwnershipLifecycleTests: XCTestCase {
         let second = item("PluginB", owner: .dpkg, package: "example-package")
         let decision = PluginUninstallationService.decision(for: first, inventory: [first, second])
         XCTAssertEqual(decision, .blocked(.sharedDPKGPackage("example-package", ["PluginA", "PluginB"])))
+    }
+
+    func testInventoryGroupsMultipleComponentsUnderOneDPKGPackage() {
+        let first = item("PluginA", owner: .dpkg, package: "example-package")
+        let second = item("PluginB", owner: .dpkg, package: "example-package")
+        let native = item("Native", owner: .filterKit)
+        let groups = PluginInventoryGroup.grouped([first, second, native])
+        let packageGroups = groups.filter { $0.kind == .dpkgPackage }
+        XCTAssertEqual(packageGroups.count, 1)
+        XCTAssertEqual(packageGroups[0].id, "dpkg:example-package")
+        XCTAssertEqual(Set(packageGroups[0].components.map(\.identifier)), Set(["PluginA", "PluginB"]))
+        XCTAssertEqual(groups.filter { $0.kind == .native }.count, 1)
+        XCTAssertFalse(groups.contains { $0.components.contains(where: { $0.identifier == "Native" }) && $0.kind == .dpkgPackage })
     }
 
     func testSinglePluginDpkgPackageUsesPackageUninstall() {

@@ -20,7 +20,7 @@ final class ApplicationPluginServiceTests: XCTestCase {
         try originalData.write(to: plist)
 
         let registry = ManagedPluginRegistry(fileURL: root.appendingPathComponent("managed.json"))
-        try registry.register(identifier: "Example", dylibPath: dylib.path, plistPath: plist.path)
+        try registry.registerInstallation(PluginInstallationRecord(identifier: "Example", installedPaths: [dylib.path, plist.path]))
         let service = ApplicationPluginService(registry: registry, stateDirectory: state, injectionDirectoryURL: injection)
         let app = ApplicationDescriptor(bundleIdentifier: "com.example.target", displayName: "Target",
                                         bundleURL: URL(fileURLWithPath: "/Applications/Target.app"), kind: .user)
@@ -78,7 +78,7 @@ final class ApplicationPluginServiceTests: XCTestCase {
         try originalData.write(to: plist)
 
         let registry = ManagedPluginRegistry(fileURL: root.appendingPathComponent("managed.json"))
-        try registry.register(identifier: "Example", dylibPath: dylib.path, plistPath: plist.path)
+        try registry.registerInstallation(PluginInstallationRecord(identifier: "Example", installedPaths: [dylib.path, plist.path]))
         let service = ApplicationPluginService(registry: registry, stateDirectory: state, injectionDirectoryURL: injection)
         let extendedApp = ApplicationDescriptor(bundleIdentifier: "com.example.extended", displayName: "Extended",
                                                  bundleURL: URL(fileURLWithPath: "/Applications/Extended.app"), kind: .user)

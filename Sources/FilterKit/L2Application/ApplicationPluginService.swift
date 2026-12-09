@@ -74,7 +74,7 @@ public struct ApplicationPluginService {
             guard isExclusive || isExtended else { continue }
 
             let currentBundles = Set(bundles(from: currentData) ?? [])
-            let managed = registry.contains(identifier: identifier,
+            let managed = registry.containsNativeInstallation(identifier: identifier,
                                             dylibPath: dylibURL.path, plistPath: plistURL.path)
             let kind: PluginAssociationKind
             switch (isExclusive, isExtended) {

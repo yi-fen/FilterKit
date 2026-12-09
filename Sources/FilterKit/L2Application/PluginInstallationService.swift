@@ -1,7 +1,8 @@
 import Foundation
 
-/// The single installation entry point for every acquisition surface. Callers may
-/// identify provenance, but only inspected input type selects Native or DPKG.
+/// The single installation entry point. File format selects the executor only:
+/// DEB always goes through DPKG; dylib/plist/ZIP goes through Native deployment.
+/// Acquisition entry point is not persisted and never decides ownership.
 public struct PluginInstallationService {
     private let inspector: PluginInspector
     private let paths: InjectionPathProvider
@@ -16,16 +17,14 @@ public struct PluginInstallationService {
         self.dpkg = dpkg; self.registry = registry
     }
 
-    public func install(_ url: URL, targetBundleIdentifier: String? = nil,
-                        source: PluginInstallationSource = .applicationsManual) throws -> PluginInstallResult {
-        let results = install([url], targetBundleIdentifier: targetBundleIdentifier, source: source)
+    public func install(_ url: URL, targetBundleIdentifier: String? = nil) throws -> PluginInstallResult {
+        let results = install([url], targetBundleIdentifier: targetBundleIdentifier)
         guard let result = results.first else { throw PluginInstallError.unsupportedInput }
         if result.status == .failed { throw PluginInstallError.commandFailed(result.message) }
         return result
     }
 
-    public func install(_ urls: [URL], targetBundleIdentifier: String? = nil,
-                        source: PluginInstallationSource = .applicationsManual) -> [PluginInstallResult] {
+    public func install(_ urls: [URL], targetBundleIdentifier: String? = nil) -> [PluginInstallResult] {
         let selectedPaths = Set(urls.map { $0.standardizedFileURL.path })
         var seenIdentities = Set<String>()
         var results: [PluginInstallResult] = []
@@ -43,7 +42,7 @@ public struct PluginInstallationService {
                     continue
                 }
                 do {
-                    results.append(try install(inspection, source: source))
+                    results.append(try install(inspection))
                 } catch {
                     results.append(PluginInstallResult(status: .failed,
                         pluginIdentifier: inspection.pluginIdentifier, message: error.localizedDescription))
@@ -58,13 +57,7 @@ public struct PluginInstallationService {
         return results
     }
 
-    /// Downloaded DEBs use exactly the same inspection, routing, execution and
-    /// receipt path as manually selected DEBs; only provenance differs.
-    public func installDownloaded(_ debURL: URL) throws -> PluginInstallResult {
-        try install(debURL, targetBundleIdentifier: nil, source: .pluginSources)
-    }
-
-    private func install(_ inspection: PluginInspection, source: PluginInstallationSource) throws -> PluginInstallResult {
+    private func install(_ inspection: PluginInspection) throws -> PluginInstallResult {
         switch inspection.route {
         case .nativeFiles:
             guard let dylib = inspection.dylibURL, let plist = inspection.generatedPlist else {
@@ -79,7 +72,6 @@ public struct PluginInstallationService {
             let previousPaths = Set(previous?.installedPaths ?? [])
             let hasTrustedNativeReceipt = previous?.ownership == .filterKit
                 && previous?.backend == .native
-                && previous?.recordState == .complete
                 && previousPaths == expectedPaths
             let dpkgResolver = DPKGPackageOwnershipResolver()
             let dylibOwner = dpkgResolver.ownership(of: dylibPath)
@@ -97,66 +89,33 @@ public struct PluginInstallationService {
                                                  allowReplacingExisting: canReplace)
             guard installed.count >= 2 else { throw PluginInstallError.fileVerificationFailed(directory.path) }
 
-            let informationStatus: PluginInformationStatus = inspection.plistURL == nil ? .autoCompletable : .complete
-            let record = PluginInstallationRecord(identifier: inspection.pluginIdentifier, source: source,
-                inputKind: inspection.kind, informationStatus: informationStatus, backend: .native,
-                ownership: .filterKit, installedPaths: installed)
-            let recordState: PluginInstallationRecordState
+            let record = PluginInstallationRecord(identifier: inspection.pluginIdentifier,
+                backend: .native, ownership: .filterKit, installedPaths: installed)
             let message: String
             do {
-                // The durable installation receipt is authoritative. The legacy pair
-                // registry is maintained as a compatibility mirror, never written first.
                 try registry.registerInstallation(record)
-                do {
-                    try registry.register(identifier: inspection.pluginIdentifier, dylibPath: installed[0], plistPath: installed[1])
-                    recordState = .complete
-                    message = canReplace
-                        ? "FilterKit Native 插件已升级；新旧文件替换和部署后验证完成。重新启动目标应用后由 ElleKit 尝试加载。"
-                        : "插件文件已由 FilterKit Native 首次部署并完成验证；重新启动目标应用后由 ElleKit 尝试加载。"
-                } catch {
-                    recordState = .complete
-                    message = "插件已部署，主要安装记录已保存；兼容登记同步失败：\(error.localizedDescription)"
+                guard registry.containsNativeInstallation(identifier: inspection.pluginIdentifier,
+                    dylibPath: installed[0], plistPath: installed[1]) else {
+                    throw PluginInstallError.installationRecordMissing
                 }
+                message = canReplace
+                    ? "FilterKit Native 插件已升级；文件替换、部署验证及管理记录复核完成。重新启动目标应用后由 ElleKit 尝试加载。"
+                    : "插件文件已由 FilterKit Native 首次部署并完成验证，管理记录已复核；重新启动目标应用后由 ElleKit 尝试加载。"
             } catch {
-                recordState = .partial
-                message = "插件文件已部署，但主要安装记录写入失败：\(error.localizedDescription)。现有文件不会被自动删除，以免破坏原有安装。"
+                throw PluginInstallError.commandFailed("文件已部署，但 FilterKit Native 管理记录未能写入并复核：\(error.localizedDescription)")
             }
             return PluginInstallResult(status: .deployed, pluginIdentifier: inspection.pluginIdentifier,
-                installedPaths: installed, message: message, ownership: .filterKit,
-                installationRecordState: recordState)
+                installedPaths: installed, message: message, ownership: .filterKit)
 
         case .dpkg:
+            // A DEB's validity and payload are validated by dpkg-deb, then the whole
+            // package is installed by DPKG. No FilterKit receipt is used to claim DPKG
+            // ownership; inventory resolves that from status + info/*.list.
             let receipt = try dpkg.install(inspection.sourceURL)
-            let dylibPaths = receipt.installedPaths.filter { URL(fileURLWithPath: $0).pathExtension == "dylib" }
-            let componentNames = Array(Set(dylibPaths.map { URL(fileURLWithPath: $0).deletingPathExtension().lastPathComponent })).sorted()
-            let componentRecords: [PluginInstallationRecord] = componentNames.isEmpty
-                ? [PluginInstallationRecord(identifier: "dpkg:" + receipt.package.identifier, source: source,
-                    inputKind: .deb, informationStatus: .unknown, backend: .dpkg, ownership: .dpkg,
-                    packageIdentifier: receipt.package.identifier, packageVersion: receipt.package.version,
-                    installedPaths: receipt.installedPaths)]
-                : componentNames.map { component in
-                    let componentPaths = receipt.installedPaths.filter {
-                        URL(fileURLWithPath: $0).deletingPathExtension().lastPathComponent == component
-                            && ["dylib", "plist"].contains(URL(fileURLWithPath: $0).pathExtension)
-                    }
-                    return PluginInstallationRecord(identifier: component, source: source,
-                        inputKind: .deb, informationStatus: .unknown, backend: .dpkg, ownership: .dpkg,
-                        packageIdentifier: receipt.package.identifier, packageVersion: receipt.package.version,
-                        installedPaths: componentPaths)
-                }
-            let recordState: PluginInstallationRecordState
-            let message: String
-            do {
-                try registry.registerInstallations(componentRecords, packageIdentifier: receipt.package.identifier)
-                recordState = .complete
-                message = receipt.message + "；已登记 \(componentNames.count) 个插件组件及其 DPKG 包归属"
-            } catch {
-                recordState = .partial
-                message = receipt.message + "；安装成功但 FilterKit 安装记录写入失败：\(error.localizedDescription)"
-            }
-            return PluginInstallResult(status: .installedByDPKG, pluginIdentifier: receipt.package.identifier,
-                message: message, ownership: .dpkg, installationRecordState: recordState,
-                dpkgPackage: receipt.package)
+            return PluginInstallResult(status: .installedByDPKG,
+                pluginIdentifier: receipt.package.identifier,
+                message: receipt.message + "；插件归属将以 DPKG status 与 info/*.list 数据库为准。",
+                ownership: .dpkg, dpkgPackage: receipt.package)
 
         case nil:
             throw PluginInstallError.unsupportedInput

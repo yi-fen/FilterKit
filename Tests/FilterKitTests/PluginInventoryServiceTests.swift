@@ -100,7 +100,7 @@ final class PluginInventoryServiceTests: XCTestCase {
         try original.write(to: plist)
 
         let registry = ManagedPluginRegistry(fileURL: root.appendingPathComponent("managed.json"))
-        try registry.register(identifier: "ExecutableOnly", dylibPath: dylib.path, plistPath: plist.path)
+        try registry.registerInstallation(PluginInstallationRecord(identifier: "ExecutableOnly", installedPaths: [dylib.path, plist.path]))
         let service = ApplicationPluginService(registry: registry, stateDirectory: state, injectionDirectoryURL: injection)
         let app = ApplicationDescriptor(bundleIdentifier: "com.example.extra", displayName: "Extra",
                                         bundleURL: URL(fileURLWithPath: "/Applications/Extra.app"), kind: .user)
@@ -117,54 +117,22 @@ final class PluginInventoryServiceTests: XCTestCase {
 
 
 final class PluginInstallationRecordTests: XCTestCase {
-    func testInstallationRecordPersistsBackendOwnershipAndInformationSeparately() throws {
+    func testNativeInstallationReceiptPersistsOnlyOwnershipProofAndExactPaths() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         let registry = ManagedPluginRegistry(fileURL: directory.appendingPathComponent("managed.json"))
-        let record = PluginInstallationRecord(identifier: "tweak.example", source: .applicationsManual,
-            inputKind: .dylib, informationStatus: .autoCompletable, backend: .native,
-            ownership: .filterKit, installedPaths: ["/var/jb/usr/lib/TweakInject/tweak.example.dylib",
-                                                    "/var/jb/usr/lib/TweakInject/tweak.example.plist"])
+        let paths = ["/var/jb/usr/lib/TweakInject/tweak.example.dylib",
+                     "/var/jb/usr/lib/TweakInject/tweak.example.plist"]
+        let record = PluginInstallationRecord(identifier: "tweak.example", installedPaths: paths)
         try registry.registerInstallation(record)
         let restored = try XCTUnwrap(registry.installationRecord(identifier: "tweak.example"))
-        XCTAssertEqual(restored.informationStatus, .autoCompletable)
         XCTAssertEqual(restored.backend, .native)
         XCTAssertEqual(restored.ownership, .filterKit)
-        XCTAssertEqual(restored.recordState, .complete)
-    }
-
-    func testRecordedDpkgOwnershipSurvivesQueryFailureAndOverridesStaleNativeRegistry() throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: root) }
-        let dylib = root.appendingPathComponent("Owned.dylib")
-        let plist = root.appendingPathComponent("Owned.plist")
-        try Data([0x4d, 0x5a]).write(to: dylib)
-        let plistData = try PropertyListSerialization.data(fromPropertyList: ["Filter": ["Bundles": ["com.example.app"]]], format: .xml, options: 0)
-        try plistData.write(to: plist)
-        let registry = ManagedPluginRegistry(fileURL: root.appendingPathComponent("managed.json"))
-        try registry.register(identifier: "Owned", dylibPath: dylib.path, plistPath: plist.path)
-        try registry.registerInstallation(PluginInstallationRecord(identifier: "tweak.owner", source: .applicationsManual,
-            inputKind: .deb, informationStatus: .unknown, backend: .dpkg, ownership: .dpkg,
-            packageIdentifier: "tweak.owner", packageVersion: "3.0", installedPaths: [dylib.path, plist.path]))
-
-        let result = try PluginInventoryService(registry: registry, injectionDirectoryURL: root).scan()
-        XCTAssertEqual(result.first?.ownership, .dpkg)
-        XCTAssertFalse(result.first?.isFilterKitManaged ?? true)
-        XCTAssertEqual(result.first?.dpkgPackage?.identifier, "tweak.owner")
-    }
-
-    func testOneDpkgPackageCanBeAssociatedWithMultiplePluginRecords() throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let registry = ManagedPluginRegistry(fileURL: directory.appendingPathComponent("managed.json"))
-        for name in ["PluginA", "PluginB"] {
-            try registry.registerInstallation(PluginInstallationRecord(identifier: name, source: .pluginSources,
-                inputKind: .deb, informationStatus: .unknown, backend: .dpkg, ownership: .dpkg,
-                packageIdentifier: "tweak.bundle", packageVersion: "1.0"))
-        }
-        XCTAssertEqual(registry.installationRecords(packageIdentifier: "tweak.bundle").count, 2)
+        XCTAssertEqual(restored.installedPaths, paths)
+        XCTAssertTrue(registry.containsNativeInstallation(identifier: "tweak.example",
+            dylibPath: paths[0], plistPath: paths[1]))
+        XCTAssertFalse(registry.containsNativeInstallation(identifier: "tweak.example",
+            dylibPath: paths[0], plistPath: "/different/path.plist"))
     }
 }

@@ -37,15 +37,13 @@ public struct PluginInstallResult: Sendable, Equatable {
     public let installedPaths: [String]
     public let message: String
     public let ownership: PluginOwnership
-    public let installationRecordState: PluginInstallationRecordState
     public let dpkgPackage: DPKGPackageMetadata?
     public init(status: PluginInstallStatus, pluginIdentifier: String, installedPaths: [String] = [],
                 message: String, ownership: PluginOwnership = .externalOrUnknown,
-                installationRecordState: PluginInstallationRecordState = .partial,
                 dpkgPackage: DPKGPackageMetadata? = nil) {
         self.status = status; self.pluginIdentifier = pluginIdentifier
         self.installedPaths = installedPaths; self.message = message
-        self.ownership = ownership; self.installationRecordState = installationRecordState
+        self.ownership = ownership
         self.dpkgPackage = dpkgPackage
     }
 }

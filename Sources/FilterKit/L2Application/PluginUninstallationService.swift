@@ -39,11 +39,9 @@ public struct PluginUninstallationService {
     /// the stored receipt, ownership and active directory are rechecked before deletion.
     public func uninstallNative(identifier: String) throws {
         guard let record = registry.installationRecord(identifier: identifier),
-              record.ownership == .filterKit, record.backend == .native,
-              record.recordState == .complete else { throw PluginInstallError.installationRecordMissing }
+              record.ownership == .filterKit, record.backend == .native else { throw PluginInstallError.installationRecordMissing }
         let directory = try paths.resolve()
         try deployer.remove(installedPaths: record.installedPaths, from: directory)
-        try registry.removeNativeEntry(identifier: identifier)
         try registry.removeInstallationRecord(identifier: identifier)
         NotificationCenter.default.post(name: .filterKitPluginInventoryDidChange, object: nil)
     }
@@ -51,15 +49,10 @@ public struct PluginUninstallationService {
     /// DPKG uninstall is explicitly package-scoped. This method intentionally does
     /// not offer per-dylib deletion for a DPKG-owned component.
     public func uninstallDPKGPackage(_ packageIdentifier: String) throws {
-        let records = registry.installationRecords(packageIdentifier: packageIdentifier)
-        // Sileo and other DPKG frontends do not create FilterKit receipts. A caller
-        // reaches this method only after inventory has established DPKG ownership
-        // from dpkg-query -S; therefore absence of our own receipt is not a blocker.
-        guard records.allSatisfy({ $0.ownership == .dpkg && $0.backend == .dpkg }) else {
+        guard DPKGPackageDatabaseIndex().packageMetadata(identifier: packageIdentifier) != nil else {
             throw PluginInstallError.ownershipUnknown
         }
         try dpkg.remove(packageIdentifier: packageIdentifier)
-        try registry.removeInstallationRecords(packageIdentifier: packageIdentifier)
         NotificationCenter.default.post(name: .filterKitPluginInventoryDidChange, object: nil)
     }
 

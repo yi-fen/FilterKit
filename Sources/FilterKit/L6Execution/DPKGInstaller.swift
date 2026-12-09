@@ -40,11 +40,16 @@ public struct DPKGInstaller {
         let payload = try executor.runCaptureFirstAvailable(dpkgDebCandidates, arguments: ["--contents", stagedDeb.path])
         guard payload.0 == 0 else { throw PluginInstallError.invalidDeb }
 
+        // With no field-name arguments, dpkg-deb -f prints the complete control
+        // stanza (including optional Name). Asking for named fields prints bare values
+        // and cannot be parsed as RFC822 control data.
         let fields = try executor.runCaptureFirstAvailable(dpkgDebCandidates,
-            arguments: ["-f", stagedDeb.path, "Package", "Version", "Architecture"])
+            arguments: ["-f", stagedDeb.path])
         guard fields.0 == 0 else { throw PluginInstallError.invalidDeb }
         let values = Self.parseControlFields(fields.1)
-        guard let packageID = values["Package"], !packageID.isEmpty else {
+        guard let packageID = values["Package"], !packageID.isEmpty,
+              let version = values["Version"], !version.isEmpty,
+              let architecture = values["Architecture"], !architecture.isEmpty else {
             throw PluginInstallError.invalidDeb
         }
 
@@ -53,8 +58,9 @@ public struct DPKGInstaller {
             throw PluginInstallError.commandFailed("dpkg -i 失败（exit \(installResult.0)）：\(installResult.1.trimmingCharacters(in: .whitespacesAndNewlines))")
         }
         return DPKGInstallReceipt(
-            package: DPKGPackageMetadata(identifier: packageID, version: values["Version"]),
-            architecture: values["Architecture"],
+            package: DPKGPackageMetadata(identifier: packageID, name: values["Name"],
+                version: version, architecture: architecture),
+            architecture: architecture,
             installedPaths: Self.parsePayloadPaths(payload.1),
             message: "DPKG 已完成安装：\(packageID)\(values["Version"].map { " (\($0))" } ?? "")"
         )
