@@ -82,13 +82,13 @@ var parentSigningIdentifierPointer: UnsafeMutablePointer<CChar>?
 var parentTeamIdentifierPointer: UnsafeMutablePointer<CChar>?
 var parentPersonaEntitled: Int32 = 0
 var parentSpawnEntitled: Int32 = 0
-var parentAdHocSigned: Int32 = 0
+var parentAdHocSignedValue: Int32 = 0
 var parentCodeDirectoryHashPointer: UnsafeMutablePointer<CChar>?
 var parentProcessStartTime: UInt64 = 0
 let peerInspection = FKInspectLocalSocketPeer(
     STDIN_FILENO, &peerPID, &peerUID, &peerGID, &peerCodeSignatureValid, &peerPathPointer,
     &parentSigningIdentifierPointer, &parentTeamIdentifierPointer, &parentPersonaEntitled,
-    &parentSpawnEntitled, &parentAdHocSigned, &parentCodeDirectoryHashPointer, &parentProcessStartTime
+    &parentSpawnEntitled, &parentAdHocSignedValue, &parentCodeDirectoryHashPointer, &parentProcessStartTime
 )
 defer {
     if let peerPathPointer { FKFreeBridgeCString(peerPathPointer) }
@@ -135,13 +135,14 @@ let workerCodeDirectoryIdentifier = workerCodeDirectoryIdentifierPointer.map { S
 let workerTeamIdentifier = workerTeamIdentifierPointer.map { String(cString: $0) }
 let workerCodeDirectoryHash = workerCodeDirectoryHashPointer.map { String(cString: $0) }
 let workerAdHocSigned = workerAdHocSignedValue == 1
+let parentAdHocSigned = parentAdHocSignedValue == 1
 let workerDirectoryIdentityVerified = workerCodeDirectoryInspection == 0 &&
     workerCodeDirectoryIdentifier == signingIdentifier && workerCodeDirectoryHash?.count == 40
 let workerIdentityReady = workerIdentityBaseReady && workerDirectoryIdentityVerified && uid == 0 && gid == 0
 let teamIdentityMatched: Bool = {
     switch (parentTeamIdentifier, workerTeamIdentifier) {
     case let (parent?, worker?): return !parent.isEmpty && parent == worker
-    case (nil, nil): return parentAdHocSigned == 1 && workerAdHocSigned
+    case (nil, nil): return parentAdHocSigned && workerAdHocSigned
     default: return false
     }
 }()
