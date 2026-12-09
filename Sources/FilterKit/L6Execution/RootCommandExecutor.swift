@@ -128,7 +128,7 @@ public struct RootCommandExecutor {
             throw PluginInstallError.privilegeExecutionUnavailable("persona 99 API 返回错误 (\(personaResult), \(uidResult), \(gidResult))")
         }
 
-        var actions = posix_spawn_file_actions_t()
+        var actions: posix_spawn_file_actions_t?
         guard posix_spawn_file_actions_init(&actions) == 0 else { throw PluginInstallError.commandFailed("初始化文件动作失败") }
         defer { posix_spawn_file_actions_destroy(&actions) }
         posix_spawn_file_actions_adddup2(&actions, writeFD, STDOUT_FILENO)
@@ -139,7 +139,7 @@ public struct RootCommandExecutor {
         let argvStrings = [executable] + arguments
         var argv = argvStrings.map { strdup($0) } + [nil]
         defer { for pointer in argv { if let pointer { free(pointer) } } }
-        var environmentValues = executionEnvironment(for: executable)
+        let environmentValues = executionEnvironment(for: executable)
         var environment: [UnsafeMutablePointer<CChar>?] = environmentValues.map { strdup("\($0.key)=\($0.value)") }
         environment.append(nil)
         defer { for pointer in environment { if let pointer { free(pointer) } } }
@@ -198,7 +198,7 @@ public struct RootCommandExecutor {
         let argvStrings = [executable] + arguments
         var argv = argvStrings.map { strdup($0) } + [nil]
         defer { for pointer in argv { if let pointer { free(pointer) } } }
-        var environmentValues = executionEnvironment(for: executable)
+        let environmentValues = executionEnvironment(for: executable)
         var environment: [UnsafeMutablePointer<CChar>?] = environmentValues.map { strdup("\($0.key)=\($0.value)") }
         environment.append(nil)
         defer { for pointer in environment { if let pointer { free(pointer) } } }
