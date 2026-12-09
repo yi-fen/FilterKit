@@ -91,13 +91,19 @@ jobs:
         run: |
           set -euo pipefail
           SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
-          swift build \
-            --configuration release \
-            --triple arm64-apple-ios15.0 \
-            --sdk "$SDK" \
-            --product FilterKitPrivilegedWorker \
+          SWIFT_BUILD_FLAGS=(
+            --configuration release
+            --triple arm64-apple-ios15.0
+            --sdk "$SDK"
+            --product FilterKitPrivilegedWorker
             --build-path build/WorkerBuild
-          WORKER="build/WorkerBuild/arm64-apple-ios15.0/release/FilterKitPrivilegedWorker"
+          )
+          swift build "${SWIFT_BUILD_FLAGS[@]}"
+          # Resolve the actual bin directory through SwiftPM instead of hard-coding the
+          # triple directory name: SwiftPM normalizes the triple directory (deployment
+          # version is dropped) and the layout can differ between build systems.
+          BIN_PATH="$(swift build "${SWIFT_BUILD_FLAGS[@]}" --show-bin-path)"
+          WORKER="$BIN_PATH/FilterKitPrivilegedWorker"
           APP="build/Derived/Build/Products/Release-iphoneos/FilterKit.app"
           test -f "$WORKER"
           mkdir -p "$APP/Helpers"
