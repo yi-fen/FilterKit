@@ -30,7 +30,10 @@ public enum ElleKitDeploymentDirectoryError: Error, Sendable, Equatable {
 /// `jbroot()` conversion for `/Library/MobileSubstrate/DynamicLibraries`; it is not treated
 /// as a Rootless layout with a different prefix.
 public struct ElleKitDeploymentDirectoryResolver: Sendable {
-    private let fileManager: FileManager
+    // FileManager is not declared Sendable on the current Foundation SDK. This resolver
+    // performs read-only directory probing and shares no mutable state, so the injected
+    // manager is held under nonisolated(unsafe).
+    private nonisolated(unsafe) let fileManager: FileManager
     private let rootlessJailbreakRoot: @Sendable () -> String?
     private let rootHideJBRootPath: @Sendable (String) -> String?
 

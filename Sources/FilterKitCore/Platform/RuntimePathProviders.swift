@@ -44,8 +44,10 @@ public struct LibJailbreakPathProvider: JailbreakPathProviding {
 public struct FilesystemProbePathProvider: JailbreakPathProviding {
     public let source: PathResolutionSource = .filesystemProbe
     private let candidateRoots: [String]
-    // FileManager conforms to Sendable on the supported Foundation SDKs.
-    private let fileManager: FileManager
+    // FileManager is not declared Sendable on the current Foundation SDK. This provider
+    // performs read-only existence probing and shares no mutable state, so the injected
+    // manager is held under nonisolated(unsafe) rather than being copied per call.
+    private nonisolated(unsafe) let fileManager: FileManager
 
     public init(candidateRoots: [String], fileManager: FileManager = .default) {
         self.candidateRoots = candidateRoots

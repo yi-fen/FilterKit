@@ -1,6 +1,6 @@
 Package: com.filterkit.app
 Name: FilterKit
-Version: 0.0.22
+Version: 0.0.23
 Architecture: iphoneos-arm64
 Description: FilterKit iOS application and injection workflow.
 Maintainer: FilterKit Project

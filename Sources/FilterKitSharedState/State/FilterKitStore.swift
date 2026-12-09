@@ -10,7 +10,7 @@ public actor FilterKitStore {
     private let pluginImportBatchService: PluginImportBatchService?
     private(set) public var applicationState = ApplicationState()
     private(set) public var operationState = OperationState()
-    private var refreshGeneration: UInt64 = 0
+    private var activeApplicationRefreshes = 0
 
     public init(applicationService: ApplicationService, iconService: ApplicationIconService? = nil, pluginImportService: PluginImportService? = nil, pluginImportBatchService: PluginImportBatchService? = nil) {
         self.applicationService = applicationService; self.iconService = iconService; self.pluginImportService = pluginImportService; self.pluginImportBatchService = pluginImportBatchService
@@ -18,25 +18,28 @@ public actor FilterKitStore {
 
     @discardableResult
     public func refreshApplications(force: Bool = false) async -> ApplicationState {
-        refreshGeneration &+= 1
-        let requestGeneration = refreshGeneration
+        // ApplicationCache already single-flights discovery. Do not supersede an earlier
+        // Store caller: doing so can return its stale empty state to the visible view while
+        // a competing startup/foreground refresh later updates the Store without notifying
+        // that view model. Count callers instead and let the shared cache arbitrate freshness.
+        activeApplicationRefreshes += 1
         applicationState.isLoading = true
         applicationState.lastError = nil
         do {
             let snapshot = try await applicationService.applications(forceRefresh: force)
-            guard requestGeneration == refreshGeneration else { return applicationState }
             applicationState.applications = snapshot.applications
             applicationState.lastScannedAt = snapshot.scannedAt
             applicationState.scanDiagnostics = snapshot.diagnostics
+            applicationState.lastError = nil
             await iconService?.reconcile(availableBundleIdentifiers: Set(snapshot.applications.map(\.bundleIdentifier)))
         } catch {
-            guard requestGeneration == refreshGeneration else { return applicationState }
             if !(error is CancellationError) {
                 applicationState.lastError = String(describing: error)
             }
             // Retain the last successful inventory and its diagnostics on transient failures.
         }
-        if requestGeneration == refreshGeneration { applicationState.isLoading = false }
+        activeApplicationRefreshes = max(0, activeApplicationRefreshes - 1)
+        applicationState.isLoading = activeApplicationRefreshes > 0
         return applicationState
     }
 

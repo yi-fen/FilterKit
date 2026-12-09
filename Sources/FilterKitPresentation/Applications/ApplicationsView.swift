@@ -138,7 +138,20 @@ public struct ApplicationsView: View {
                 } else if let error = model.errorMessage, model.applications.isEmpty {
                     VStack(spacing: 8) { Image(systemName: "app.dashed").font(.largeTitle); Text("Application scan unavailable").font(.headline); Text(error).font(.caption).foregroundStyle(.secondary) }.multilineTextAlignment(.center).padding()
                 } else if model.applications.isEmpty {
-                    VStack(spacing: 8) { Image(systemName: "square.grid.2x2").font(.largeTitle); Text("No applications").font(.headline); Text("No matching applications were found.").font(.caption).foregroundStyle(.secondary) }.multilineTextAlignment(.center).padding()
+                    VStack(spacing: 8) {
+                        Image(systemName: "square.grid.2x2").font(.largeTitle)
+                        Text("No applications").font(.headline)
+                        Text("The application inventory is empty or unavailable. Pull to refresh or try again shortly.")
+                            .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                        Button("Retry scan") { Task { await model.refresh(force: true) } }
+                    }.padding()
+                } else if model.visibleApplications.isEmpty {
+                    VStack(spacing: 8) {
+                        Image(systemName: "magnifyingglass").font(.largeTitle)
+                        Text("No matching applications").font(.headline)
+                        Text("Try another name or bundle identifier.").font(.caption).foregroundStyle(.secondary)
+                        Button("Clear search") { model.searchText = "" }
+                    }.multilineTextAlignment(.center).padding()
                 } else {
                     VStack(spacing: 0) {
                         List(model.visibleApplications) { app in
@@ -234,6 +247,9 @@ private struct ApplicationDetailView: View {
             Section("Discovery") { DetailRow(title: "Source", value: application.discoverySource.rawValue) }
         }
         .navigationTitle(application.displayName)
+        // Detail metadata is a form-like list; inline title avoids large-title overlap
+        // with the first List section on iOS 15 NavigationView.
+        .navigationBarTitleDisplayMode(.inline)
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: 8) {
                 if model.isImporting {

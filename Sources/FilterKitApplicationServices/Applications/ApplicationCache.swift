@@ -16,12 +16,17 @@ public actor ApplicationCache {
 
     public func load(using provider: any ApplicationDiscoveryProviding, forceRefresh: Bool = false) async throws -> ApplicationSnapshot {
         if !forceRefresh, !stale, Date() < expiration, let snapshot { return snapshot }
-        // Requests arriving during the same valid scan share it, including forced refreshes.
-        if let inFlight { return try await inFlight.task.value }
+        // Requests arriving during the same scan share it. Re-check the generation after
+        // suspension: a waiter must not publish/return a result invalidated while it waited.
+        if let shared = inFlight {
+            let result = try await shared.task.value
+            guard generation == shared.generation else { throw CancellationError() }
+            return result
+        }
 
         let requestID = UUID()
         let requestGeneration = generation
-        let task = Task.detached(priority: .userInitiated) { [provider] in
+        let task = Task.detached(priority: .utility) { [provider] in
             let result = try await provider.discoverApplications()
             let unique = Dictionary(result.applications.map { ($0.bundleIdentifier, $0) }, uniquingKeysWith: { first, _ in first })
             let sorted = unique.values.sorted {

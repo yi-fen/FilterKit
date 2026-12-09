@@ -60,3 +60,34 @@ final class ApplicationServiceTests: XCTestCase {
         XCTAssertNil(snapshot)
     }
 }
+
+private actor OverlappingRefreshProvider: ApplicationDiscoveryProviding {
+    nonisolated let providerIdentifier = "tests.overlapping-refresh"
+    private(set) var calls = 0
+
+    func discoverApplications() async throws -> ApplicationDiscoveryResult {
+        calls += 1
+        try await Task.sleep(for: .milliseconds(80))
+        let app = ApplicationDescriptor(bundleIdentifier: "com.example.concurrent", displayName: "Concurrent", bundleURL: nil)
+        return ApplicationDiscoveryResult(applications: [app], diagnostics: .init(rawProxyCount: 1, acceptedCount: 1))
+    }
+}
+
+extension ApplicationServiceTests {
+    func testConcurrentStoreRefreshCallersBothReceivePublishedInventory() async {
+        let provider = OverlappingRefreshProvider()
+        let store = FilterKitStore(applicationService: ApplicationService(provider: provider))
+
+        async let first = store.refreshApplications(force: false)
+        try? await Task.sleep(for: .milliseconds(10))
+        async let second = store.refreshApplications(force: false)
+        let states = await (first, second)
+
+        XCTAssertEqual(states.0.applications.map(\.bundleIdentifier), ["com.example.concurrent"])
+        XCTAssertEqual(states.1.applications.map(\.bundleIdentifier), ["com.example.concurrent"])
+        let finalState = await store.currentApplicationState()
+        XCTAssertFalse(finalState.isLoading)
+        let calls = await provider.calls
+        XCTAssertEqual(calls, 1)
+    }
+}

@@ -10,13 +10,42 @@ public enum DescriptorRelativeWorkerError: Error, Sendable, Equatable {
     case invalidRequest
     case unauthorized
     case packageOwnedDestination
-    case cannotOpenPath
+    case cannotOpenPath(WorkerOpenFailure)
     case stagedFileNotRegular
     case destinationExists
     case publishFailed
     case pairMismatch
     case rollbackRefused
     case unsupportedOperation
+}
+
+/// Diagnostic carried when a descriptor-relative openat/open/dup fails. The raw errno,
+/// failing component, stage, parent FD, logical path and process identity are preserved
+/// instead of collapsing every open failure into an indistinguishable `cannotOpenPath`.
+public struct WorkerOpenFailure: Sendable, Equatable {
+    public let stage: String
+    public let component: String
+    public let directoryFD: Int32
+    public let logicalPath: String
+    public let errno: Int32
+    public let uid: Int32
+    public let gid: Int32
+
+    public var category: String {
+        switch errno {
+        case ENOENT: return "notFound"
+        case ENOTDIR: return "notDirectory"
+        case EACCES, EPERM: return "permissionDenied"
+        case ELOOP: return "symlinkRejected"
+        case EINVAL: return "invalidArgument"
+        default: return "unknown"
+        }
+    }
+
+    public func describe() -> String {
+        "stage=\(stage) category=\(category) errno=\(errno) \(String(cString: strerror(errno))) " +
+        "component=\(component) fd=\(directoryFD) path=\(logicalPath) uid=\(uid) gid=\(gid)"
+    }
 }
 
 /// Executes only the four fixed pair operations. All path traversal is descriptor-relative
@@ -43,7 +72,10 @@ public struct DescriptorRelativePluginPairWorker: ConstrainedPluginPairWorker {
             throw DescriptorRelativeWorkerError.invalidRequest
         }
 
-        let rootFD = try openDirectoryTree(configuredDeploymentRoot)
+        let rootFD = try openRootDirectory(configuredDeploymentRoot, stage: "rootDirectory")
+        if let rootInfo = fstatIdentity(rootFD) {
+            printDiagnostic("[FilterKitWorker] rootAnchored dev=\(rootInfo.st_dev) ino=\(rootInfo.st_ino)")
+        }
         defer { _ = close(rootFD) }
         let destinationFD = try openDirectoryBeneath(rootFD: rootFD, rootPath: configuredDeploymentRoot,
                                                      directoryPath: request.destinationDirectory)
@@ -108,11 +140,49 @@ public struct DescriptorRelativePluginPairWorker: ConstrainedPluginPairWorker {
         }
     }
 
-    private func openDirectoryTree(_ absolutePath: String) throws -> Int32 {
+    private func printDiagnostic(_ message: String) {
+        // Swift print already writes one diagnostic line; avoid a second stderr copy.
+        print(message)
+    }
+
+    private func makeFailure(stage: String, component: String, fd: Int32, path: String, code: Int32) -> WorkerOpenFailure {
+        WorkerOpenFailure(stage: stage, component: component, directoryFD: fd, logicalPath: path,
+                          errno: code, uid: Int32(getuid()), gid: Int32(getgid()))
+    }
+
+    private func openFailed(_ failure: WorkerOpenFailure) -> DescriptorRelativeWorkerError {
+        printDiagnostic("[FilterKitWorker] cannotOpenPath \(failure.describe())")
+        return .cannotOpenPath(failure)
+    }
+
+    // Route C: the trusted deployment root (and the staged-file parent, which is a sibling
+    // outside the root subtree) is opened once, after authorization, by an absolute path
+    // that may follow system layout links such as /var -> /private/var. Below this anchored
+    // FD, every component is still opened relative with openat(O_NOFOLLOW).
+    private func openRootDirectory(_ absolutePath: String, stage: String) throws -> Int32 {
         guard absolutePath.hasPrefix("/"), !absolutePath.contains("..") else { throw DescriptorRelativeWorkerError.invalidRequest }
-        let fd = open("/", O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
-        guard fd >= 0 else { throw DescriptorRelativeWorkerError.cannotOpenPath }
-        return try descend(fd: fd, components: absolutePath.split(separator: "/").map(String.init))
+        printDiagnostic("[FilterKitWorker] openRootDirectory stage=\(stage) path=\(absolutePath)")
+        let fd = open(absolutePath, O_RDONLY | O_DIRECTORY)
+        guard fd >= 0 else {
+            throw openFailed(makeFailure(stage: stage, component: Self.basename(absolutePath), fd: -1,
+                                          path: absolutePath, code: errno))
+        }
+        var info = stat()
+        guard fstat(fd, &info) == 0, (info.st_mode & mode_t(S_IFMT)) == mode_t(S_IFDIR) else {
+            _ = close(fd)
+            throw openFailed(makeFailure(stage: stage, component: Self.basename(absolutePath), fd: -1,
+                                          path: absolutePath, code: ENOTDIR))
+        }
+        return fd
+    }
+
+    private static func basename(_ path: String) -> String {
+        (path as NSString).lastPathComponent
+    }
+
+    private func fstatIdentity(_ fd: Int32) -> stat? {
+        var info = stat()
+        return fstat(fd, &info) == 0 ? info : nil
     }
 
     private func openDirectoryBeneath(rootFD: Int32, rootPath: String, directoryPath: String) throws -> Int32 {
@@ -120,15 +190,23 @@ public struct DescriptorRelativePluginPairWorker: ConstrainedPluginPairWorker {
         let relative = directoryPath == rootPath ? "" : String(directoryPath.dropFirst(prefix.count))
         guard directoryPath == rootPath || directoryPath.hasPrefix(prefix) else { throw DescriptorRelativeWorkerError.invalidRequest }
         let duplicate = dup(rootFD)
-        guard duplicate >= 0 else { throw DescriptorRelativeWorkerError.cannotOpenPath }
-        return try descend(fd: duplicate, components: relative.isEmpty ? [] : relative.split(separator: "/").map(String.init))
+        guard duplicate >= 0 else {
+            throw openFailed(makeFailure(stage: "destinationDirectory", component: "(dup rootFD)",
+                                                    fd: rootFD, path: directoryPath, code: errno))
+        }
+        return try descend(fd: duplicate, stage: "destinationDirectory", basePath: directoryPath,
+                           components: relative.isEmpty ? [] : relative.split(separator: "/").map(String.init))
     }
 
-    private func descend(fd initialFD: Int32, components: [String]) throws -> Int32 {
+    private func descend(fd initialFD: Int32, stage: String, basePath: String, components: [String]) throws -> Int32 {
         var current = initialFD
         for component in components {
             let next = component.withCString { openat(current, $0, O_RDONLY | O_DIRECTORY | O_NOFOLLOW) }
-            guard next >= 0 else { _ = close(current); throw DescriptorRelativeWorkerError.cannotOpenPath }
+            guard next >= 0 else {
+                _ = close(current)
+                throw openFailed(makeFailure(stage: stage, component: component, fd: current,
+                                                       path: basePath, code: errno))
+            }
             _ = close(current)
             current = next
         }
@@ -142,9 +220,13 @@ public struct DescriptorRelativePluginPairWorker: ConstrainedPluginPairWorker {
         let components = absolutePath.split(separator: "/").map(String.init)
         guard let basename = components.last, !basename.isEmpty else { throw DescriptorRelativeWorkerError.invalidRequest }
         let parentPath = "/" + components.dropLast().joined(separator: "/")
-        let parentFD = try openDirectoryTree(parentPath)
+        let parentFD = try openRootDirectory(parentPath, stage: "stagedFileParent")
         let fd = basename.withCString { openat(parentFD, $0, O_RDONLY | O_NOFOLLOW) }
-        guard fd >= 0 else { _ = close(parentFD); throw DescriptorRelativeWorkerError.cannotOpenPath }
+        guard fd >= 0 else {
+            _ = close(parentFD)
+            throw openFailed(makeFailure(stage: "stagedFile", component: basename, fd: parentFD,
+                                                   path: absolutePath, code: errno))
+        }
         var info = stat()
         guard fstat(fd, &info) == 0, (info.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG) else {
             _ = close(fd); _ = close(parentFD); throw DescriptorRelativeWorkerError.stagedFileNotRegular

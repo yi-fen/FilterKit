@@ -1,12 +1,11 @@
-# FilterKit 0.0.22
+# FilterKit 0.0.23
 
-FilterKit 0.0.22 advances the formal Persona 99 worker trust path. It binds the AF_UNIX `LOCAL_PEERPID` credential to the running parent executable's kernel CDHash, extracts the matching CodeDirectory Signing Identifier and Team Identifier, reads the live entitlement blob through `csops`, and rejects PID reuse or signature changes during inspection.
+FilterKit 0.0.23 repairs the Applications inventory refresh lifecycle and the application-detail navigation layout, based on the supplied `FilterKit-0.0.22-CI-Fix12` source.
 
-The build now signs the parent app with the two required Persona 99 entitlements and signs the one-shot worker with a separate identifier and an empty entitlement set. A concrete on-demand worker client performs correlated protocol-v3 handshakes and can be injected into the existing `WorkerBackedPluginPairDeploymentBackend`. No resident RootDaemon is created.
+The shared Store no longer invalidates an earlier caller merely because another startup, foreground, or view refresh overlaps it. It counts active refresh callers and publishes the shared cache result to each caller. Cache waiters also re-check the scan generation after suspension so an invalidated in-flight result cannot escape through the waiter path. Discovery runs at utility priority.
 
-Important boundary: the worker authenticates the parent but still rejects actual pair operations with `worker_operation_backend_not_connected`. `FilterKitFactory` continues to use `UnavailableInjectionDeployment`; no real plugin deployment or ElleKit load is claimed. The Darwin Objective-C bridge has not yet been compiled with Xcode/iOS SDK or verified on a Dopamine device.
+The LaunchServices adapter now rejects an empty proxy response or a response containing no usable application records as a discovery failure. Such a transient/malformed response is not cached as a valid empty inventory, and the last known-good inventory remains available. The Applications page distinguishes an empty inventory from a search with no matches and offers retry/clear-search actions. Application detail uses an inline navigation title to prevent large-title overlap with the first metadata rows.
 
-See `Documentation/0.0.22-正式开发报告.md` for the exact implementation, test results, and remaining device-validation work.
+The existing Worker deployment path remains fail-closed. This release does not claim iOS SDK or device validation; LaunchServices private-selector behavior must still be verified on the target iOS/jailbreak environment.
 
-
-The macOS packaging workflow now performs strict post-signing and post-staging verification of both arm64 Mach-O executables and their final entitlement sets. Verification errors are fatal; the workflow no longer suppresses `ldid -e` failures.
+See `Documentation/0.0.23-正式开发报告.md` for implementation details, tests, and remaining validation boundaries.

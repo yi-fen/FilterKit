@@ -8,12 +8,51 @@
 #import <sys/socket.h>
 #import <sys/un.h>
 #import <sys/types.h>
-#import <libproc.h>
 #import <fcntl.h>
 #import <mach-o/loader.h>
 #import <CommonCrypto/CommonDigest.h>
 #import <sys/stat.h>
 #import <string.h>
+
+// iPhoneOS SDK does not expose <libproc.h> / <sys/proc_info.h> (those live in the macOS
+// SDK only). The proc_pidinfo / proc_pidpath prototypes and the proc_bsdinfo layout are
+// copied from the open XNU proc_info.h so this bridge can compile against the iOS SDK
+// without the macOS-only header. Private interfaces may be unavailable at runtime; every
+// caller below still treats failure as unavailable evidence and fails closed.
+#ifndef PROC_PIDTBSDINFO
+#define PROC_PIDTBSDINFO 3
+#endif
+#ifndef PROC_PIDPATHINFO_MAXSIZE
+#define PROC_PIDPATHINFO_MAXSIZE 4096
+#endif
+
+struct proc_bsdinfo {
+    uint32_t pbi_flags;
+    uint32_t pbi_status;
+    uint32_t pbi_xstatus;
+    uint32_t pbi_pid;
+    uint32_t pbi_ppid;
+    uid_t pbi_uid;
+    gid_t pbi_gid;
+    uid_t pbi_ruid;
+    gid_t pbi_rgid;
+    uid_t pbi_svuid;
+    gid_t pbi_svgid;
+    uint32_t rfu_1;
+    char pbi_comm[16];
+    char pbi_name[32];
+    uint32_t pbi_nfiles;
+    uint32_t pbi_pgid;
+    uint32_t pbi_pjobc;
+    uint32_t e_tdev;
+    uint32_t e_tpgid;
+    int32_t pbi_nice;
+    uint64_t pbi_start_tvsec;
+    uint64_t pbi_start_tvusec;
+};
+
+extern int proc_pidinfo(int pid, int flavor, uint64_t arg, void *buffer, int buffersize);
+extern int proc_pidpath(int pid, void *buffer, uint32_t buffersize);
 
 FKIconLookupStatus FKLookupApplicationIcon(NSString *bundleIdentifier, CGFloat scale, UIImage **imageOut) {
     if (imageOut) *imageOut = nil;

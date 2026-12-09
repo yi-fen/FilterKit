@@ -32,6 +32,10 @@ public struct LaunchServicesApplicationProvider: ApplicationDiscoveryProviding {
               let raw = workspace.perform(selector)?.takeUnretainedValue() as? [NSObject] else {
             throw ApplicationDiscoveryError.invalidResponse
         }
+        // LaunchServices can transiently return an empty proxy array during early startup
+        // or while its registration database is changing. Never publish/cache that as a
+        // successful empty inventory: it would replace the last known-good application list.
+        guard !raw.isEmpty else { throw ApplicationDiscoveryError.emptyInventory }
 
         var results: [String: ApplicationDescriptor] = [:]
         var identifierReads = 0, urlReads = 0, nameReads = 0
@@ -69,7 +73,10 @@ public struct LaunchServicesApplicationProvider: ApplicationDiscoveryProviding {
                 discoverySource: .launchServices)
         }
 
-        // An empty inventory is valid; distinguish it from an unavailable/malformed LS response above.
+        // A non-empty proxy response with zero usable records is also treated as a
+        // transient/malformed discovery result, not as proof that the device has no apps.
+        guard !results.isEmpty else { throw ApplicationDiscoveryError.emptyInventory }
+
         let elapsed = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
         let diagnostics = ApplicationScanDiagnostics(
             rawProxyCount: raw.count, acceptedCount: results.count,
