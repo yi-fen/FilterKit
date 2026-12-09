@@ -134,6 +134,7 @@ public struct ApplicationPluginService {
     /// the effective Bundle list is regenerated as (original + extensions) - disabled.
     public func setExtendedAssociation(_ associated: Bool, plugin: PluginFileReference,
                                        for application: ApplicationDescriptor) throws {
+        guard application.kind == .user else { throw ApplicationPluginControlError.notFilterKitManaged }
         try mutate(plugin: plugin) { record, baselineBundles in
             if associated {
                 record.extendedBundleIdentifiers.insert(application.bundleIdentifier)
@@ -169,7 +170,9 @@ public struct ApplicationPluginService {
 
     private func mutate(plugin: PluginFileReference,
                         update: (inout OverrideRecord, [String]) throws -> Void) throws {
-        guard plugin.isFilterKitManaged else { throw ApplicationPluginControlError.notFilterKitManaged }
+        // File ownership controls installation, upgrade and removal, not association
+        // policy. DPKG-owned plists may be updated through the same reversible
+        // OverrideRecord path; the original bytes remain the authoritative baseline.
         guard fileManager.fileExists(atPath: plugin.dylibURL.path),
               fileManager.fileExists(atPath: plugin.plistURL.path) else {
             throw ApplicationPluginControlError.pluginFilesMissing
@@ -178,6 +181,15 @@ public struct ApplicationPluginService {
         let currentData = try Data(contentsOf: plugin.plistURL)
         var record = loadOverride(identifier: plugin.identifier)
             ?? OverrideRecord(originalPlist: currentData)
+        // DPKG upgrades may replace a package-owned plist while the extension
+        // override record survives. Detect that replacement and rebase our saved
+        // extension policy on the new package-provided original configuration.
+        if let expectedCurrent = try? effectivePlist(from: record.originalPlist, record: record),
+           currentData != expectedCurrent {
+            record.originalPlist = currentData
+            record.disabledBundleIdentifiers = []
+            record.disabledExecutableNames = []
+        }
         guard let baselineBundles = bundles(from: record.originalPlist) else {
             throw ApplicationPluginControlError.unsupportedFilter
         }

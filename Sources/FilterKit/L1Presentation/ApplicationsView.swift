@@ -6,76 +6,50 @@ import UniformTypeIdentifiers
 
 @MainActor
 private final class ApplicationListModel: ObservableObject {
-    @Published private(set) var applications: [ApplicationDescriptor]
+    @Published private(set) var applications: [ApplicationDescriptor] = []
     @Published var searchText = ""
     @Published var showSystemApplications = false
     @Published private(set) var isRefreshing = false
     @Published private(set) var hasCompletedInitialScan = false
     @Published private(set) var scanMessage = ""
 
-    private let provider = LaunchServicesApplicationProvider()
-    private var lastRefresh = Date.distantPast
-    private var changeObserver: LaunchServicesApplicationsChangeObserver?
+    private let inventory = ApplicationInventoryStore.shared
+    private var cancellables = Set<AnyCancellable>()
 
     init() {
-        // The authoritative inventory comes from LaunchServices, not a persisted snapshot.
-        applications = []
-        hasCompletedInitialScan = false
-        changeObserver = LaunchServicesApplicationsChangeObserver { [weak self] in
+        applications = inventory.applications
+        scanMessage = inventory.scanMessage
+        inventory.$applications.sink { [weak self] value in
             Task { @MainActor [weak self] in
-                ApplicationIconProvider.invalidateAll()
-                await self?.refresh(force: true)
+                self?.applications = value
+                self?.hasCompletedInitialScan = true
             }
-        }
+        }.store(in: &cancellables)
+        inventory.$scanMessage.sink { [weak self] value in
+            Task { @MainActor [weak self] in self?.scanMessage = value }
+        }.store(in: &cancellables)
+        inventory.$isRefreshing.sink { [weak self] value in
+            Task { @MainActor [weak self] in self?.isRefreshing = value }
+        }.store(in: &cancellables)
     }
 
     var visibleApplications: [ApplicationDescriptor] {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         return applications.filter { app in
             (showSystemApplications || app.kind != .system)
-                && (query.isEmpty
-                    || app.displayName.localizedStandardContains(query)
+                && (query.isEmpty || app.displayName.localizedStandardContains(query)
                     || app.bundleIdentifier.localizedStandardContains(query))
         }
     }
 
     func refresh(force: Bool = false) async {
-        guard !isRefreshing else { return }
-        guard force || Date().timeIntervalSince(lastRefresh) > 45 else { return }
-        isRefreshing = true
-        defer { isRefreshing = false }
-        do {
-            let result = try await provider.discoverApplications { [weak self] initialInventory in
-                await MainActor.run {
-                    guard let self, !initialInventory.isEmpty else { return }
-                    self.applications = initialInventory
-                    self.hasCompletedInitialScan = true
-                }
-            }
-            guard !result.applications.isEmpty else {
-                hasCompletedInitialScan = true
-                return
-            }
-            applications = result.applications
-            hasCompletedInitialScan = true
-            lastRefresh = Date()
-            scanMessage = String(
-                format: NSLocalizedString("已发现 %d 个应用 · 首屏 %d ms · 完整扫描 %d ms", comment: "Application scan summary"),
-                result.applications.count,
-                Int(result.initialInventoryDurationMilliseconds),
-                Int(result.durationMilliseconds)
-            )
-        } catch {
-            // A transient LaunchServices failure never replaces the current in-memory inventory.
-            hasCompletedInitialScan = true
-            scanMessage = applications.isEmpty ? error.localizedDescription : "保留上次应用列表 · \(error.localizedDescription)"
-        }
+        await inventory.refresh(force: force)
+        hasCompletedInitialScan = true
     }
 }
 
 public struct ApplicationsView: View {
     @StateObject private var model = ApplicationListModel()
-    @State private var selectedApplication: ApplicationDescriptor?
     @State private var injectionTargetApplication: ApplicationDescriptor?
     @State private var showingImporter = false
     @State private var isBusy = false
@@ -85,7 +59,7 @@ public struct ApplicationsView: View {
 
     public var body: some View {
         NavigationView {
-            List {
+        List {
                 if model.visibleApplications.isEmpty {
                     if !model.hasCompletedInitialScan && model.applications.isEmpty {
                         HStack(spacing: 12) {
@@ -106,18 +80,16 @@ public struct ApplicationsView: View {
                     }
                 } else {
                     ForEach(model.visibleApplications) { application in
-                        Button {
-                            injectionTargetApplication = application
-                            selectedApplication = application
+                        NavigationLink {
+                            ApplicationDetailView(application: application)
                         } label: {
                             SharedApplicationRow(
                                 bundleIdentifier: application.bundleIdentifier,
                                 displayName: application.displayName,
-                                badges: application.kind == .unknown ? ["未分类"] : [],
-                                trailingSystemImage: selectedApplication?.bundleIdentifier == application.bundleIdentifier ? "checkmark.circle.fill" : nil
+                                badges: application.kind == .unknown ? ["未分类"] : []
                             )
                         }
-                        .buttonStyle(.plain)
+                        .simultaneousGesture(TapGesture().onEnded { injectionTargetApplication = application })
                     }
                 }
             }
@@ -180,20 +152,12 @@ public struct ApplicationsView: View {
             .fileImporter(isPresented: $showingImporter, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
                 handleSelection(result)
             }
-            .sheet(item: $selectedApplication) { application in
-                ApplicationDetailView(application: application)
-            }
             .task { await model.refresh(force: true) }
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
                 // Reconcile after returning from Settings or an installer; bypass the throttle.
                 Task { await model.refresh(force: true) }
             }
             .onChange(of: model.applications) { updatedApplications in
-                if let selectedApplication {
-                    self.selectedApplication = updatedApplications.first {
-                        $0.bundleIdentifier == selectedApplication.bundleIdentifier
-                    }
-                }
                 if let injectionTargetApplication {
                     self.injectionTargetApplication = updatedApplications.first {
                         $0.bundleIdentifier == injectionTargetApplication.bundleIdentifier
@@ -237,7 +201,6 @@ public struct ApplicationsView: View {
 private struct ApplicationDetailView: View {
     let application: ApplicationDescriptor
 
-    @Environment(\.dismiss) private var dismiss
     @State private var plugins: [ApplicationPluginDescriptor] = []
     // Start false so the initial .task is not rejected by the in-flight guard.
     @State private var isLoading = false
@@ -249,8 +212,7 @@ private struct ApplicationDetailView: View {
     @State private var installationMessage = ""
 
     var body: some View {
-        NavigationView {
-            List {
+        List {
                 Section {
                     HStack(spacing: 12) {
                         ApplicationIconView(bundleIdentifier: application.bundleIdentifier)
@@ -328,11 +290,6 @@ private struct ApplicationDetailView: View {
             .listStyle(.insetGrouped)
             .navigationTitle("应用详情")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button("完成") { dismiss() }
-                }
-            }
             .task { reloadPlugins() }
             .fileImporter(isPresented: $showingImporter, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
                 handleImport(result)
@@ -340,7 +297,6 @@ private struct ApplicationDetailView: View {
             .onReceive(NotificationCenter.default.publisher(for: .filterKitPluginInventoryDidChange)) { _ in
                 reloadPlugins()
             }
-        }
     }
 
     private func ownershipLabel(_ ownership: PluginOwnership) -> String {

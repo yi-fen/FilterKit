@@ -76,9 +76,11 @@ public struct PluginInventoryListEntry: Identifiable, Sendable, Equatable {
     public let version: String?
     public let author: String?
     public let dpkgPackage: DPKGPackageMetadata?
+    public let nativeGroupBundleIdentifier: String?
     public let components: [PluginInventoryItem]
 
     public var isDPKGPackage: Bool { dpkgPackage != nil }
+    public var isNativeApplicationGroup: Bool { nativeGroupBundleIdentifier != nil }
 
     public init(dpkgPackage: DPKGPackageMetadata, components: [PluginInventoryItem]) {
         self.id = "dpkg:\(dpkgPackage.identifier)"
@@ -86,6 +88,7 @@ public struct PluginInventoryListEntry: Identifiable, Sendable, Equatable {
         self.version = dpkgPackage.version ?? components.first?.version
         self.author = dpkgPackage.author ?? components.first?.author
         self.dpkgPackage = dpkgPackage
+        self.nativeGroupBundleIdentifier = nil
         self.components = components.sorted { $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending }
     }
 
@@ -95,7 +98,18 @@ public struct PluginInventoryListEntry: Identifiable, Sendable, Equatable {
         self.version = plugin.version
         self.author = plugin.author
         self.dpkgPackage = nil
+        self.nativeGroupBundleIdentifier = nil
         self.components = [plugin]
+    }
+
+    public init(nativeGroupBundleIdentifier: String, components: [PluginInventoryItem]) {
+        self.id = "native-app:\(nativeGroupBundleIdentifier)"
+        self.displayName = nativeGroupBundleIdentifier
+        self.version = nil
+        self.author = nil
+        self.dpkgPackage = nil
+        self.nativeGroupBundleIdentifier = nativeGroupBundleIdentifier
+        self.components = components.sorted { $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending }
     }
 
     /// DPKG identity is strictly Package Identifier. Matching display names/authors
@@ -114,7 +128,28 @@ public struct PluginInventoryListEntry: Identifiable, Sendable, Equatable {
             }
         }
 
-        var entries = standalone.map(PluginInventoryListEntry.init(plugin:))
+        var nativeGroups: [String: [PluginInventoryItem]] = [:]
+        var independent: [PluginInventoryItem] = []
+        for plugin in standalone {
+            guard let data = try? Data(contentsOf: plugin.plistURL),
+                  let root = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
+                  let filter = root["Filter"] as? [String: Any],
+                  let bundles = filter["Bundles"] as? [String],
+                  Set(bundles).count == 1, let bundleID = bundles.first, !bundleID.isEmpty else {
+                independent.append(plugin)
+                continue
+            }
+            nativeGroups[bundleID, default: []].append(plugin)
+        }
+
+        var entries = independent.map(PluginInventoryListEntry.init(plugin:))
+        for (bundleID, components) in nativeGroups {
+            if components.count == 1 {
+                entries.append(PluginInventoryListEntry(plugin: components[0]))
+            } else {
+                entries.append(PluginInventoryListEntry(nativeGroupBundleIdentifier: bundleID, components: components))
+            }
+        }
         for identifier in packageComponents.keys.sorted() {
             guard let package = packageMetadata[identifier],
                   let components = packageComponents[identifier] else { continue }

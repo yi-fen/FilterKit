@@ -57,6 +57,25 @@ final class PluginInventoryServiceTests: XCTestCase {
         XCTAssertEqual(result.first?.displayName, "Visible")
         XCTAssertEqual(result.first?.ownership, .filterKit)
     }
+    func testNativePluginsWithSameSingleExclusiveBundleAreGrouped() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        var plugins: [PluginInventoryItem] = []
+        for name in ["First", "Second"] {
+            let dylib = root.appendingPathComponent(name + ".dylib")
+            let plist = root.appendingPathComponent(name + ".plist")
+            try Data([1]).write(to: dylib)
+            try PropertyListSerialization.data(fromPropertyList: ["Filter": ["Bundles": ["com.example.target"]]], format: .xml, options: 0).write(to: plist)
+            plugins.append(PluginInventoryItem(identifier: name, displayName: name,
+                dylibURL: dylib, plistURL: plist, ownership: .filterKit))
+        }
+        let entries = PluginInventoryListEntry.makeEntries(from: plugins)
+        XCTAssertEqual(entries.count, 1)
+        XCTAssertEqual(entries[0].nativeGroupBundleIdentifier, "com.example.target")
+        XCTAssertEqual(entries[0].components.count, 2)
+    }
+
     func testPackageListEntriesMergeOnlyByPackageIdentifier() throws {
         let root = URL(fileURLWithPath: "/var/jb/usr/lib/TweakInject")
         func plugin(_ id: String, packageID: String, name: String) -> PluginInventoryItem {

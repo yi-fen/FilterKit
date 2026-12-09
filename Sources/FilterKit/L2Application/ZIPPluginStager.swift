@@ -6,10 +6,16 @@ import Darwin
 import Glibc
 #endif
 
+public struct StagedZIPPluginComponent: Sendable {
+    public let dylibURL: URL
+    public let plistURL: URL?
+}
+
 public struct StagedZIPPlugin: Sendable {
     public let workspaceURL: URL
     public let dylibURL: URL
     public let plistURL: URL?
+    public let components: [StagedZIPPluginComponent]
 }
 
 /// Flat ZIP reader for one plugin pair. It rejects paths, links, encrypted/data-descriptor
@@ -43,7 +49,7 @@ public struct ZIPPluginStager {
               u16(tail, eocd + 8) == u16(tail, eocd + 10) else { throw PluginInstallError.unsupportedInput }
         let eocdOffset = archiveSize - UInt64(tailLength) + UInt64(eocd)
         let count = Int(u16(tail, eocd + 10)), centralSize = UInt64(u32(tail, eocd + 12)), centralOffset = UInt64(u32(tail, eocd + 16))
-        guard count > 0, count <= 16, centralSize <= 2 * 1024 * 1024,
+        guard count > 0, count <= 64, centralSize <= 2 * 1024 * 1024,
               centralOffset <= eocdOffset, centralSize <= eocdOffset - centralOffset else { throw PluginInstallError.unsupportedInput }
         let central = try readAt(input, offset: centralOffset, count: Int(centralSize))
         var entries: [Entry] = []; var cursor = 0; var total: UInt64 = 0; var names = Set<String>()
@@ -73,17 +79,26 @@ public struct ZIPPluginStager {
         }
         guard cursor == central.count else { throw PluginInstallError.unsupportedInput }
         let dylibs = entries.filter { $0.name.lowercased().hasSuffix(".dylib") }
-        guard dylibs.count == 1, let dylibEntry = dylibs.first else { throw PluginInstallError.unsupportedInput }
-        let base = URL(fileURLWithPath: dylibEntry.name).deletingPathExtension().lastPathComponent
-        let plistEntry = entries.first { $0.name == base + ".plist" }
+            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
         let allPlists = entries.filter { $0.name.lowercased().hasSuffix(".plist") }
-        guard allPlists.count == (plistEntry == nil ? 0 : 1) else { throw PluginInstallError.unsupportedInput }
+        guard !dylibs.isEmpty, dylibs.count <= 32 else { throw PluginInstallError.unsupportedInput }
+        var paired: [(Entry, Entry?)] = []
+        var usedPlists = Set<String>()
+        for dylib in dylibs {
+            let base = URL(fileURLWithPath: dylib.name).deletingPathExtension().lastPathComponent
+            let plist = allPlists.first { URL(fileURLWithPath: $0.name).deletingPathExtension().lastPathComponent == base }
+            if let plist { usedPlists.insert(plist.name) }
+            paired.append((dylib, plist))
+        }
+        // Every supplied plist must have a same-basename dylib; do not guess pairs.
+        guard usedPlists.count == allPlists.count else { throw PluginInstallError.unsupportedInput }
 
         let workspace = FileManager.default.temporaryDirectory.appendingPathComponent("FilterKit-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: false)
         do {
             var extracted: [String: URL] = [:]
-            for entry in [dylibEntry] + (plistEntry.map { [$0] } ?? []) {
+            let entriesToExtract = paired.flatMap { pair in [pair.0] + (pair.1.map { [$0] } ?? []) }
+            for entry in entriesToExtract {
                 let header = try readAt(input, offset: entry.localOffset, count: 30)
                 guard u32(header, 0) == 0x04034b50, u16(header, 6) == entry.flags, u16(header, 8) == entry.method else { throw PluginInstallError.unsupportedInput }
                 let nameLength = Int(u16(header, 26)), extraLength = Int(u16(header, 28))
@@ -98,8 +113,14 @@ public struct ZIPPluginStager {
                 guard status == 0 else { throw PluginInstallError.unsupportedInput }
                 extracted[entry.name] = destination
             }
-            guard let dylibURL = extracted[dylibEntry.name] else { throw PluginInstallError.unsupportedInput }
-            return StagedZIPPlugin(workspaceURL: workspace, dylibURL: dylibURL, plistURL: plistEntry.flatMap { extracted[$0.name] })
+            let components = try paired.map { dylibEntry, plistEntry -> StagedZIPPluginComponent in
+                guard let dylibURL = extracted[dylibEntry.name] else { throw PluginInstallError.unsupportedInput }
+                return StagedZIPPluginComponent(dylibURL: dylibURL,
+                    plistURL: plistEntry.flatMap { extracted[$0.name] })
+            }
+            guard let first = components.first else { throw PluginInstallError.unsupportedInput }
+            return StagedZIPPlugin(workspaceURL: workspace, dylibURL: first.dylibURL,
+                plistURL: first.plistURL, components: components)
         } catch { try? FileManager.default.removeItem(at: workspace); throw error }
     }
 

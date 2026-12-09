@@ -9,6 +9,20 @@ public enum PluginInstallRoute: Sendable, Equatable {
     case dpkg
 }
 
+public struct PluginInspectionComponent: Sendable, Equatable {
+    public let pluginIdentifier: String
+    public let dylibURL: URL
+    public let plistURL: URL?
+    public let generatedPlist: Data
+
+    public init(pluginIdentifier: String, dylibURL: URL, plistURL: URL?, generatedPlist: Data) {
+        self.pluginIdentifier = pluginIdentifier
+        self.dylibURL = dylibURL
+        self.plistURL = plistURL
+        self.generatedPlist = generatedPlist
+    }
+}
+
 public struct PluginInspection: Sendable, Equatable {
     public let sourceURL: URL
     public let kind: PluginInputKind
@@ -18,12 +32,15 @@ public struct PluginInspection: Sendable, Equatable {
     public let plistURL: URL?
     public let generatedPlist: Data?
     public let workspaceURL: URL?
+    public let additionalComponents: [PluginInspectionComponent]
 
     public init(sourceURL: URL, kind: PluginInputKind, route: PluginInstallRoute?, pluginIdentifier: String,
-                dylibURL: URL? = nil, plistURL: URL? = nil, generatedPlist: Data? = nil, workspaceURL: URL? = nil) {
+                dylibURL: URL? = nil, plistURL: URL? = nil, generatedPlist: Data? = nil,
+                workspaceURL: URL? = nil, additionalComponents: [PluginInspectionComponent] = []) {
         self.sourceURL = sourceURL; self.kind = kind; self.route = route
         self.pluginIdentifier = pluginIdentifier; self.dylibURL = dylibURL
         self.plistURL = plistURL; self.generatedPlist = generatedPlist; self.workspaceURL = workspaceURL
+        self.additionalComponents = additionalComponents
     }
 }
 

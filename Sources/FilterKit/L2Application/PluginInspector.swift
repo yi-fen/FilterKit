@@ -3,6 +3,40 @@ import Foundation
 public struct PluginInspector {
     public init() {}
 
+    public func inspectAll(_ url: URL, targetBundleIdentifier: String? = nil) throws -> [PluginInspection] {
+        guard url.pathExtension.lowercased() == "zip" else {
+            return [try inspect(url, targetBundleIdentifier: targetBundleIdentifier)]
+        }
+        let bundleID = targetBundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let staged = try ZIPPluginStager().stage(url)
+        do {
+            var components: [PluginInspectionComponent] = []
+            for component in staged.components {
+                try validateMachO(component.dylibURL)
+                let filterData: Data
+                if let plistURL = component.plistURL {
+                    filterData = try Data(contentsOf: plistURL)
+                    try validateFilterPlist(filterData)
+                } else {
+                    guard !bundleID.isEmpty else { throw PluginInstallError.targetBundleIdentifierMissing }
+                    filterData = try generatedFilter(bundleID)
+                }
+                components.append(PluginInspectionComponent(
+                    pluginIdentifier: component.dylibURL.deletingPathExtension().lastPathComponent,
+                    dylibURL: component.dylibURL, plistURL: component.plistURL, generatedPlist: filterData))
+            }
+            guard let first = components.first else { throw PluginInstallError.unsupportedInput }
+            return [PluginInspection(sourceURL: url, kind: .zip, route: .nativeFiles,
+                pluginIdentifier: first.pluginIdentifier, dylibURL: first.dylibURL,
+                plistURL: first.plistURL, generatedPlist: first.generatedPlist,
+                workspaceURL: staged.workspaceURL,
+                additionalComponents: Array(components.dropFirst()))]
+        } catch {
+            try? FileManager.default.removeItem(at: staged.workspaceURL)
+            throw error
+        }
+    }
+
     public func inspect(_ url: URL, targetBundleIdentifier: String? = nil) throws -> PluginInspection {
         let bundleID = targetBundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         switch url.pathExtension.lowercased() {

@@ -39,6 +39,19 @@ final class PluginInspectorTests: XCTestCase {
         XCTAssertEqual(inspection.pluginIdentifier, "Demo")
     }
 
+    func testZIPCanContainMultipleDylibAndPlistPairs() throws {
+        let archive = Bundle.module.url(forResource: "multi-plugin", withExtension: "zip", subdirectory: "Fixtures")!
+        let staged = try ZIPPluginStager().stage(archive)
+        defer { try? FileManager.default.removeItem(at: staged.workspaceURL) }
+        XCTAssertEqual(staged.components.count, 2)
+        let inspections = try PluginInspector().inspectAll(archive)
+        defer { for item in inspections { if let workspace = item.workspaceURL { try? FileManager.default.removeItem(at: workspace) } } }
+        XCTAssertEqual(inspections.count, 1)
+        XCTAssertEqual(inspections[0].pluginIdentifier, "Alpha")
+        XCTAssertEqual(inspections[0].additionalComponents.map(\.pluginIdentifier), ["Beta"])
+        XCTAssertEqual(inspections[0].additionalComponents.count, 1)
+    }
+
     func testDylibWithExistingPlistDoesNotRequireTargetBundleIdentifier() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

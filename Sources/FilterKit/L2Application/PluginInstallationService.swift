@@ -31,25 +31,26 @@ public struct PluginInstallationService {
                 let pairedDylib = url.deletingPathExtension().appendingPathExtension("dylib").standardizedFileURL.path
                 if selectedPaths.contains(pairedDylib) { continue }
             }
+            var workspaceToRemove: URL?
             do {
-                let inspection = try inspector.inspect(url, targetBundleIdentifier: targetBundleIdentifier)
-                let identity = (inspection.dylibURL ?? inspection.sourceURL).standardizedFileURL.path
-                guard seenIdentities.insert(identity).inserted else {
-                    if let workspace = inspection.workspaceURL { try? FileManager.default.removeItem(at: workspace) }
-                    continue
+                let inspections = try inspector.inspectAll(url, targetBundleIdentifier: targetBundleIdentifier)
+                workspaceToRemove = inspections.compactMap(\.workspaceURL).first
+                for inspection in inspections {
+                    let identity = (inspection.dylibURL ?? inspection.sourceURL).standardizedFileURL.path
+                    guard seenIdentities.insert(identity).inserted else { continue }
+                    do {
+                        results.append(contentsOf: try install(inspection))
+                    } catch {
+                        results.append(PluginInstallResult(status: .failed,
+                            pluginIdentifier: inspection.pluginIdentifier, message: error.localizedDescription))
+                    }
                 }
-                do {
-                    results.append(try install(inspection))
-                } catch {
-                    results.append(PluginInstallResult(status: .failed,
-                        pluginIdentifier: inspection.pluginIdentifier, message: error.localizedDescription))
-                }
-                if let workspace = inspection.workspaceURL { try? FileManager.default.removeItem(at: workspace) }
             } catch {
                 results.append(PluginInstallResult(status: .failed,
                     pluginIdentifier: url.deletingPathExtension().lastPathComponent,
                     message: error.localizedDescription))
             }
+            if let workspaceToRemove { try? FileManager.default.removeItem(at: workspaceToRemove) }
         }
         return results
     }
@@ -59,38 +60,52 @@ public struct PluginInstallationService {
         try install(debURL, targetBundleIdentifier: nil)
     }
 
-    private func install(_ inspection: PluginInspection) throws -> PluginInstallResult {
+    private func install(_ inspection: PluginInspection) throws -> [PluginInstallResult] {
         switch inspection.route {
         case .nativeFiles:
             guard let dylib = inspection.dylibURL, let plist = inspection.generatedPlist else {
                 throw PluginInstallError.unsupportedInput
             }
-            let directory = try paths.resolve()
-            let dylibPath = URL(fileURLWithPath: directory.path).appendingPathComponent(dylib.lastPathComponent).standardizedFileURL.path
-            let dpkgIndex = DPKGPackageDatabaseIndex()
-            if let package = dpkgIndex.packageOwning(
-                dylibURL: URL(fileURLWithPath: dylibPath), directory: directory) {
-                throw PluginInstallError.destinationAlreadyExists("\(dylibPath)（由 DPKG 包 \(package.identifier) 管理）")
+            let components = [PluginInspectionComponent(pluginIdentifier: inspection.pluginIdentifier,
+                dylibURL: dylib, plistURL: inspection.plistURL, generatedPlist: plist)] + inspection.additionalComponents
+            var results: [PluginInstallResult] = []
+            for component in components {
+                do {
+                    results.append(try installNative(dylib: component.dylibURL,
+                        plistData: component.generatedPlist, identifier: component.pluginIdentifier))
+                } catch {
+                    results.append(PluginInstallResult(status: .failed,
+                        pluginIdentifier: component.pluginIdentifier, message: error.localizedDescription))
+                }
             }
-            // No installation receipt is written or consulted. Existing files are
-            // never silently replaced; the live filesystem and DPKG .list are authoritative.
-            let installed = try deployer.deploy(dylib: dylib, plistData: plist, into: directory)
-            guard installed.count >= 2 else { throw PluginInstallError.fileVerificationFailed(directory.path) }
-            let message = "FilterKit Native 文件部署完成并通过文件验证；重新启动目标应用后由 ElleKit 尝试加载。"
-            return PluginInstallResult(status: .deployed, pluginIdentifier: inspection.pluginIdentifier,
-                installedPaths: installed, message: message)
+            return results
 
         case .dpkg:
             let receipt = try dpkg.install(inspection.sourceURL)
-            return PluginInstallResult(status: .installedByDPKG,
+            return [PluginInstallResult(status: .installedByDPKG,
                 pluginIdentifier: receipt.package.identifier,
                 installedPaths: receipt.installedPaths,
                 message: receipt.message,
-                dpkgPackage: receipt.package)
+                dpkgPackage: receipt.package)]
 
         case nil:
             throw PluginInstallError.unsupportedInput
         }
+    }
+
+    private func installNative(dylib: URL, plistData: Data, identifier: String) throws -> PluginInstallResult {
+        let directory = try paths.resolve()
+        let dylibPath = URL(fileURLWithPath: directory.path).appendingPathComponent(dylib.lastPathComponent).standardizedFileURL.path
+        let dpkgIndex = DPKGPackageDatabaseIndex()
+        if let package = dpkgIndex.packageOwning(
+            dylibURL: URL(fileURLWithPath: dylibPath), directory: directory) {
+            throw PluginInstallError.destinationAlreadyExists("\(dylibPath)（由 DPKG 包 \(package.identifier) 管理）")
+        }
+        let installed = try deployer.deploy(dylib: dylib, plistData: plistData, into: directory)
+        guard installed.count >= 2 else { throw PluginInstallError.fileVerificationFailed(directory.path) }
+        return PluginInstallResult(status: .deployed, pluginIdentifier: identifier,
+            installedPaths: installed,
+            message: "FilterKit Native 文件部署完成并通过文件验证；重新启动目标应用后由 ElleKit 尝试加载。")
     }
 
 }

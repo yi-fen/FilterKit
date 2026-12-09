@@ -34,7 +34,6 @@ private final class PluginListModel: ObservableObject {
             plugins = try await Task.detached(priority: .userInitiated) {
                 try PluginInventoryService().scan()
             }.value
-            exclusiveApplicationIcons = [:]
             let iconEntries = PluginInventoryListEntry.makeEntries(from: plugins)
             Task { await loadExclusiveApplicationIcons(for: iconEntries) }
             errorMessage = ""
@@ -45,8 +44,9 @@ private final class PluginListModel: ObservableObject {
 
     /// Resolve all row icons with one LaunchServices scan, not one full app scan per row.
     private func loadExclusiveApplicationIcons(for entries: [PluginInventoryListEntry]) async {
-        guard let scan = try? await LaunchServicesApplicationProvider().discoverApplications() else { return }
-        let applications = scan.applications.sorted {
+        let inventory = ApplicationInventoryStore.shared
+        await inventory.refresh()
+        let applications = inventory.applications.sorted {
             $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending
         }
         let associationService = ApplicationPluginService()
@@ -115,6 +115,8 @@ public struct PluginsView: View {
                         NavigationLink {
                             if let package = entry.dpkgPackage {
                                 PluginPackageDetailView(entry: entry, package: package) { Task { await model.reload() } }
+                            } else if let bundleID = entry.nativeGroupBundleIdentifier {
+                                PluginNativeGroupDetailView(entry: entry, bundleIdentifier: bundleID) { Task { await model.reload() } }
                             } else if let plugin = entry.components.first {
                                 PluginDetailView(plugin: plugin) { Task { await model.reload() } }
                             }
@@ -145,7 +147,9 @@ public struct PluginsView: View {
     }
 }
 
+@MainActor
 private struct PluginInventoryRow: View {
+    @ObservedObject private var inventory = ApplicationInventoryStore.shared
     let entry: PluginInventoryListEntry
     let exclusiveApplicationIcon: UIImage?
 
@@ -163,10 +167,15 @@ private struct PluginInventoryRow: View {
             .background(Color(uiColor: .secondarySystemBackground))
             .clipShape(RoundedRectangle(cornerRadius: 10))
             VStack(alignment: .leading, spacing: 4) {
-                Text(entry.displayName).font(.body).foregroundStyle(.primary).lineLimit(1)
+                let groupApp = entry.nativeGroupBundleIdentifier.flatMap { id in
+                    inventory.applications.first { $0.bundleIdentifier == id }
+                }
+                Text(groupApp?.displayName ?? entry.displayName).font(.body).foregroundStyle(.primary).lineLimit(1)
                 HStack(spacing: 8) {
                     if let version = entry.version { Text("v\(version)") }
-                    Text(entry.isDPKGPackage ? "DPKG · \(entry.components.count) 个插件" : "FilterKit 文件管理")
+                    if entry.isDPKGPackage { Text("DPKG · \(entry.components.count) 个插件") }
+                    else if entry.isNativeApplicationGroup { Text("独占关联插件组 · \(entry.components.count) 个插件") }
+                    else { Text("FilterKit 文件管理") }
                 }.font(.caption2).foregroundStyle(.tertiary)
                 if let author = entry.author, !author.isEmpty {
                     Text(author).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
@@ -174,6 +183,44 @@ private struct PluginInventoryRow: View {
             }
         }
         .padding(.vertical, 5)
+    }
+}
+
+@MainActor
+private struct PluginNativeGroupDetailView: View {
+    @ObservedObject private var inventory = ApplicationInventoryStore.shared
+    let entry: PluginInventoryListEntry
+    let bundleIdentifier: String
+    let onChanged: () -> Void
+
+    private var application: ApplicationDescriptor? {
+        inventory.applications.first { $0.bundleIdentifier == bundleIdentifier }
+    }
+
+    var body: some View {
+        List {
+            Section("独占关联应用") {
+                SharedApplicationRow(bundleIdentifier: bundleIdentifier,
+                    displayName: application?.displayName ?? bundleIdentifier,
+                    badges: application == nil ? ["未安装"] : ["独占关联"])
+                Text(bundleIdentifier).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+            }
+            Section("插件组 · \(entry.components.count) 个组件") {
+                ForEach(entry.components) { component in
+                    NavigationLink {
+                        PluginDetailView(plugin: component, onChanged: onChanged)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(component.displayName).foregroundStyle(.primary)
+                            Text(component.identifier).font(.caption2).foregroundStyle(.secondary)
+                        }.padding(.vertical, 3)
+                    }
+                }
+            }
+        }
+        .listStyle(.insetGrouped)
+        .navigationTitle(application?.displayName ?? bundleIdentifier)
+        .navigationBarTitleDisplayMode(.inline)
     }
 }
 
@@ -287,10 +334,9 @@ private final class PluginDetailModel: ObservableObject {
                 if currentSnapshot.allBundleIdentifiers.contains(app.bundleIdentifier) { return true }
                 return currentSnapshot.exclusiveExecutableNames.contains(executableName(for: app) ?? "")
             }
-            // Association editing remains available only to FilterKit-managed files
-            // with an installed ordinary-app association. DPKG ownership independently
-            // grants package-scoped uninstall, not direct plist mutation.
-            canEditAssociations = plugin.isFilterKitManaged && hasOrdinaryUserApplicationAssociation
+            // Association policy is independent from package ownership. DPKG keeps
+            // package-scoped install/upgrade/uninstall while FilterKit manages overrides.
+            canEditAssociations = hasOrdinaryUserApplicationAssociation
             errorMessage = ""
         } catch {
             hasOrdinaryUserApplicationAssociation = false
@@ -309,10 +355,8 @@ private final class PluginDetailModel: ObservableObject {
     func setExtended(_ enabled: Bool, bundleID: String) {
         guard canEditAssociations,
               let app = applications.first(where: { $0.bundleIdentifier == bundleID && $0.kind == .user }) else { return }
-        let writableReference = PluginFileReference(identifier: plugin.identifier,
-            dylibURL: plugin.dylibURL, plistURL: plugin.plistURL, isFilterKitManaged: true)
         do {
-            try associations.setExtendedAssociation(enabled, plugin: writableReference, for: app)
+            try associations.setExtendedAssociation(enabled, plugin: plugin.fileReference, for: app)
             snapshot = try associations.associationSnapshot(for: plugin.fileReference)
             errorMessage = ""
         } catch {

@@ -5,8 +5,8 @@ import ObjectiveC
 import UIKit
 #endif
 
-/// Fast LaunchServices inventory adapter. It deliberately reads only the fields needed
-/// to render the first application list; icons and secondary metadata are loaded separately.
+/// LaunchServices inventory adapter. It publishes one complete descriptor per installed
+/// application so presentation never swaps provisional metadata for a second scan phase.
 public struct LaunchServicesApplicationProvider: Sendable {
     public init() {}
 
@@ -14,36 +14,29 @@ public struct LaunchServicesApplicationProvider: Sendable {
         try await discoverApplications(onInitialInventory: { _ in })
     }
 
-    /// Publishes the minimal inventory as soon as it is available, then enriches it
-    /// with optional LaunchServices metadata on the same background scan.
+    /// Builds one complete, stable inventory and publishes it once. No provisional
+    /// descriptors are sent to the UI, so names/classification/order cannot jump later.
     public func discoverApplications(
         onInitialInventory: @escaping @Sendable ([ApplicationDescriptor]) async -> Void
     ) async throws -> ApplicationScanResult {
         try await Task.detached(priority: .userInitiated) {
-            try await Self.scan(onInitialInventory: onInitialInventory)
+            let result = try Self.scan()
+            await onInitialInventory(result.applications)
+            return result
         }.value
     }
 
-    private static func scan(
-        onInitialInventory: @Sendable ([ApplicationDescriptor]) async -> Void
-    ) async throws -> ApplicationScanResult {
+    private static func scan() throws -> ApplicationScanResult {
         let start = DispatchTime.now().uptimeNanoseconds
         #if canImport(ObjectiveC) && canImport(UIKit)
         guard let workspaceClass = NSClassFromString("LSApplicationWorkspace") as? NSObject.Type else {
             throw ApplicationDiscoveryError.serviceUnavailable
         }
-
-        // TrollFools' imported `LSApplicationWorkspace.default()` maps to the
-        // Objective-C class selector `defaultWorkspace`.
         let workspaceSelector = NSSelectorFromString("defaultWorkspace")
         guard workspaceClass.responds(to: workspaceSelector),
               let workspace = workspaceClass.perform(workspaceSelector)?.takeUnretainedValue() as? NSObject else {
             throw ApplicationDiscoveryError.serviceUnavailable
         }
-
-        // Keep FilterKit's established allInstalledApplications() inventory contract.
-        // TrollFools uses allApplications(); we borrow its useful proxy metadata, not
-        // its broader inventory selector or injector-specific filtering rules.
         let applicationsSelector = NSSelectorFromString("allInstalledApplications")
         guard workspace.responds(to: applicationsSelector),
               let proxies = workspace.perform(applicationsSelector)?.takeUnretainedValue() as? [NSObject] else {
@@ -51,66 +44,32 @@ public struct LaunchServicesApplicationProvider: Sendable {
         }
         guard !proxies.isEmpty else { throw ApplicationDiscoveryError.emptyInventory }
 
-        // Phase 1: read only the fields needed to paint the list. In particular,
-        // do not call teamID/applicationType/version or read Info.plist for every app
-        // before the first inventory can reach the UI.
-        var initialByIdentifier: [String: ApplicationDescriptor] = [:]
-        var proxyByIdentifier: [String: NSObject] = [:]
-        initialByIdentifier.reserveCapacity(proxies.count)
-        proxyByIdentifier.reserveCapacity(proxies.count)
-
+        var byIdentifier: [String: ApplicationDescriptor] = [:]
+        byIdentifier.reserveCapacity(proxies.count)
         for proxy in proxies {
             guard let identifier = string("applicationIdentifier", from: proxy),
                   !identifier.isEmpty,
                   let bundleURL = url("bundleURL", from: proxy) else { continue }
-            let name = string("localizedName", from: proxy) ?? identifier
-            initialByIdentifier[identifier] = ApplicationDescriptor(
+            let applicationType = string("applicationType", from: proxy)
+            let proxyName = string("localizedName", from: proxy)
+            let name = (proxyName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+                ? proxyName! : (fallbackDisplayName(at: bundleURL) ?? identifier)
+            byIdentifier[identifier] = ApplicationDescriptor(
                 bundleIdentifier: identifier,
                 displayName: name,
                 bundleURL: bundleURL,
-                kind: ApplicationClassification.classify(bundleURL: bundleURL)
-            )
-            proxyByIdentifier[identifier] = proxy
-        }
-
-        guard !initialByIdentifier.isEmpty else { throw ApplicationDiscoveryError.emptyInventory }
-        let initialApplications = sorted(Array(initialByIdentifier.values))
-        let initialElapsed = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
-        await onInitialInventory(initialApplications)
-
-        // Phase 2: enrich after the first list has been published. Optional selectors
-        // and Info.plist fallback can be comparatively expensive on large inventories.
-        var enrichedByIdentifier: [String: ApplicationDescriptor] = [:]
-        enrichedByIdentifier.reserveCapacity(initialApplications.count)
-        for (identifier, proxy) in proxyByIdentifier {
-            guard let base = initialByIdentifier[identifier] else { continue }
-            let applicationType = string("applicationType", from: proxy)
-            let teamIdentifier = string("teamID", from: proxy)
-            let shortVersion = string("shortVersionString", from: proxy)
-            let displayName = base.displayName == identifier
-                ? (fallbackDisplayName(at: base.bundleURL) ?? identifier)
-                : base.displayName
-            enrichedByIdentifier[identifier] = ApplicationDescriptor(
-                bundleIdentifier: identifier,
-                displayName: displayName,
-                bundleURL: base.bundleURL,
-                kind: ApplicationClassification.classify(
-                    applicationType: applicationType,
-                    bundleURL: base.bundleURL
-                ),
+                kind: ApplicationClassification.classify(applicationType: applicationType, bundleURL: bundleURL),
                 applicationType: applicationType,
-                teamIdentifier: teamIdentifier,
-                shortVersion: shortVersion
+                teamIdentifier: string("teamID", from: proxy),
+                shortVersion: string("shortVersionString", from: proxy)
             )
         }
-        let applications = sorted(Array(enrichedByIdentifier.values))
+        guard !byIdentifier.isEmpty else { throw ApplicationDiscoveryError.emptyInventory }
+        let applications = sorted(Array(byIdentifier.values))
         let elapsed = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
-        return ApplicationScanResult(
-            applications: applications,
-            durationMilliseconds: elapsed,
-            rawCount: proxies.count,
-            initialInventoryDurationMilliseconds: initialElapsed
-        )
+        return ApplicationScanResult(applications: applications,
+            durationMilliseconds: elapsed, rawCount: proxies.count,
+            initialInventoryDurationMilliseconds: elapsed)
         #else
         throw ApplicationDiscoveryError.unsupportedPlatform
         #endif

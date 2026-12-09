@@ -42,7 +42,33 @@ final class ApplicationPluginServiceTests: XCTestCase {
         XCTAssertEqual(plugins.count, 1)
         XCTAssertFalse(plugins[0].isFilterKitManaged)
         XCTAssertThrowsError(try service.setExtendedAssociation(true, plugin: plugins[0].fileReference,
-            for: app("com.example.second")))
+            for: app("com.example.second", kind: .system)))
+    }
+
+    func testSystemApplicationCannotBeAddedAsExtensionAssociation() throws {
+        let (root, injection, state) = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let service = ApplicationPluginService(stateDirectory: state, injectionDirectoryURL: injection)
+        let reference = PluginFileReference(identifier: "Example",
+            dylibURL: injection.appendingPathComponent("Example.dylib"),
+            plistURL: injection.appendingPathComponent("Example.plist"), isFilterKitManaged: false)
+        XCTAssertThrowsError(try service.setExtendedAssociation(true, plugin: reference,
+            for: app("com.example.system", kind: .system)))
+    }
+
+    func testDPKGOwnedPluginCanReceiveExtensionAssociationWithoutChangingFileOwnership() throws {
+        let (root, injection, state) = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let service = ApplicationPluginService(stateDirectory: state, injectionDirectoryURL: injection)
+        let reference = PluginFileReference(identifier: "Example",
+            dylibURL: injection.appendingPathComponent("Example.dylib"),
+            plistURL: injection.appendingPathComponent("Example.plist"),
+            isFilterKitManaged: false)
+        try service.setExtendedAssociation(true, plugin: reference, for: app("com.example.second"))
+        let snapshot = try service.associationSnapshot(for: reference)
+        XCTAssertEqual(snapshot.exclusiveBundleIdentifiers, ["com.example.first"])
+        XCTAssertEqual(snapshot.extendedBundleIdentifiers, ["com.example.second"])
+        XCTAssertFalse(reference.isFilterKitManaged)
     }
 
     func testApplicationPageUsesSamePlistDrivenInventory() throws {
