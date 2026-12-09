@@ -1,12 +1,16 @@
 import SwiftUI
-import FilterKitComposition
-import FilterKitPresentation
+import FilterKit
 
 @main
 struct FilterKitApp: App {
     var body: some Scene {
         WindowGroup {
-            RootTabView(store: FilterKitFactory.sharedStore)
+            TabView {
+                ApplicationsView()
+                    .tabItem { Label("Applications", systemImage: "square.grid.2x2") }
+                PluginsView()
+                    .tabItem { Label("Plugins", systemImage: "puzzlepiece.extension") }
+            }
         }
     }
 }

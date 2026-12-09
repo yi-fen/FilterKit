@@ -1,0 +1,199 @@
+name: FilterKit Rootless and roothide DEB Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Build target (Rootful is intentionally unsupported)
+        required: true
+        type: choice
+        options:
+          - both
+          - rootless
+          - roothide
+        default: both
+      configuration:
+        description: Xcode build configuration
+        required: true
+        type: choice
+        options:
+          - Release
+        default: Release
+
+permissions:
+  contents: read
+
+jobs:
+  select-targets:
+    runs-on: macos-latest
+    outputs:
+      matrix: ${{ steps.targets.outputs.matrix }}
+    steps:
+      - id: targets
+        shell: bash
+        env:
+          REQUESTED_TARGET: ${{ inputs.target }}
+        run: |
+          set -euo pipefail
+          case "$REQUESTED_TARGET" in
+            both)      matrix='["rootless","roothide"]' ;;
+            rootless)  matrix='["rootless"]' ;;
+            roothide)  matrix='["roothide"]' ;;
+            *) echo "Unsupported target: $REQUESTED_TARGET" >&2; exit 2 ;;
+          esac
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
+  build-deb:
+    needs: select-targets
+    runs-on: macos-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        jailbreak: ${{ fromJson(needs.select-targets.outputs.matrix) }}
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Verify current macOS and Xcode toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          sw_vers
+          xcode-select -p
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+
+      - name: Install build and packaging tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          brew update
+          brew install xcodegen dpkg ldid make fakeroot
+          xcodegen --version
+          dpkg-deb --version
+          gmake --version | head -n 1
+          ldid -h >/dev/null 2>&1 || true
+
+      - name: Select matching Theos distribution
+        shell: bash
+        env:
+          JAILBREAK_TARGET: ${{ matrix.jailbreak }}
+        run: |
+          set -euo pipefail
+          case "$JAILBREAK_TARGET" in
+            rootless)
+              THEOS_REPOSITORY="https://github.com/theos/theos.git"
+              THEOS_PACKAGE_SCHEME="rootless"
+              ;;
+            roothide)
+              THEOS_REPOSITORY="https://github.com/roothide/theos.git"
+              THEOS_PACKAGE_SCHEME="roothide"
+              ;;
+            *) echo "Unsupported jailbreak target: $JAILBREAK_TARGET" >&2; exit 2 ;;
+          esac
+          THEOS="$RUNNER_TEMP/theos-$JAILBREAK_TARGET"
+          git clone --recursive "$THEOS_REPOSITORY" "$THEOS"
+          test -f "$THEOS/makefiles/common.mk"
+          {
+            echo "THEOS=$THEOS"
+            echo "THEOS_REPOSITORY=$THEOS_REPOSITORY"
+            echo "THEOS_PACKAGE_SCHEME=$THEOS_PACKAGE_SCHEME"
+          } >> "$GITHUB_ENV"
+          echo "Using $THEOS_REPOSITORY ($THEOS_PACKAGE_SCHEME)"
+
+      - name: Generate Xcode project
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodegen generate --spec Project.yml
+          test -d FilterKit.xcodeproj
+
+      - name: Build iOS application with current Xcode SDK
+        shell: bash
+        env:
+          CONFIGURATION: ${{ inputs.configuration }}
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project FilterKit.xcodeproj \
+            -scheme FilterKit \
+            -configuration "$CONFIGURATION" \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/FilterKitDerivedData" \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+          APP_PATH="$RUNNER_TEMP/FilterKitDerivedData/Build/Products/${CONFIGURATION}-iphoneos/FilterKit.app"
+          test -d "$APP_PATH"
+          test -f "$APP_PATH/Info.plist"
+          echo "FILTERKIT_APP_PATH=$APP_PATH" >> "$GITHUB_ENV"
+
+      - name: Sign final app Mach-O binaries with ldid
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash Build/Scripts/sign-app-ldid.sh "$FILTERKIT_APP_PATH" App/FilterKit.entitlements
+
+      - name: Resolve Theos install prefix and stage app bundle
+        shell: bash
+        env:
+          JAILBREAK_TARGET: ${{ matrix.jailbreak }}
+        run: |
+          set -euo pipefail
+          PREFIX="$(gmake -s -f Tools/theos-prefix.mk THEOS="$THEOS" THEOS_PACKAGE_SCHEME="$THEOS_PACKAGE_SCHEME" print-prefix)"
+          case "$JAILBREAK_TARGET:$PREFIX" in
+            rootless:/var/jb) ;;
+            roothide:|roothide:/) ;;
+            *) echo "Unexpected Theos install prefix '$PREFIX' for $JAILBREAK_TARGET" >&2; exit 4 ;;
+          esac
+          rm -rf layout packages
+          mkdir -p "layout${PREFIX}/Applications"
+          ditto "$FILTERKIT_APP_PATH" "layout${PREFIX}/Applications/FilterKit.app"
+          echo "Theos install prefix: '${PREFIX}'"
+          echo "FILTERKIT_PACKAGE_PREFIX=$PREFIX" >> "$GITHUB_ENV"
+
+      - name: Build DEB using selected Theos
+        shell: bash
+        env:
+          JAILBREAK_TARGET: ${{ matrix.jailbreak }}
+        run: |
+          set -euo pipefail
+          gmake package FINALPACKAGE=1 THEOS="$THEOS" THEOS_PACKAGE_SCHEME="$THEOS_PACKAGE_SCHEME"
+          DEB_COUNT="$(find packages -maxdepth 1 -type f -name '*.deb' | wc -l | tr -d ' ')"
+          [[ "$DEB_COUNT" = "1" ]] || { echo "Expected exactly one DEB, found $DEB_COUNT" >&2; exit 5; }
+          DEB_PATH="$(find packages -maxdepth 1 -type f -name '*.deb' -print -quit)"
+          test -n "$DEB_PATH"
+          dpkg-deb --info "$DEB_PATH"
+          EXTRACTED="$RUNNER_TEMP/FilterKit-deb-check"
+          rm -rf "$EXTRACTED" && mkdir -p "$EXTRACTED"
+          dpkg-deb -x "$DEB_PATH" "$EXTRACTED"
+          APP_BUNDLE="$(find "$EXTRACTED" -type d -name FilterKit.app -print -quit)"
+          test -n "$APP_BUNDLE" || { echo "FilterKit.app missing from DEB payload" >&2; exit 6; }
+          APP_EXEC="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP_BUNDLE/Info.plist")"
+          test -f "$APP_BUNDLE/$APP_EXEC"
+          file "$APP_BUNDLE/$APP_EXEC" | grep -q 'Mach-O'
+          case "$JAILBREAK_TARGET:$APP_BUNDLE" in
+            rootless:*"/var/jb/Applications/FilterKit.app") ;;
+            roothide:*"/Applications/FilterKit.app") ;;
+            *) echo "Payload path does not match target: $APP_BUNDLE" >&2; exit 7 ;;
+          esac
+          dpkg-deb --contents "$DEB_PATH"
+          mkdir -p "$RUNNER_TEMP/FilterKitArtifacts"
+          cp "$DEB_PATH" "$RUNNER_TEMP/FilterKitArtifacts/FilterKit-${JAILBREAK_TARGET}-0.0.17.deb"
+          shasum -a 256 "$RUNNER_TEMP/FilterKitArtifacts/FilterKit-${JAILBREAK_TARGET}-0.0.17.deb" | tee "$RUNNER_TEMP/FilterKitArtifacts/SHA256SUMS.txt"
+          {
+            echo "target=$JAILBREAK_TARGET"
+            echo "theos_repository=$THEOS_REPOSITORY"
+            echo "theos_scheme=$THEOS_PACKAGE_SCHEME"
+            echo "install_prefix=$FILTERKIT_PACKAGE_PREFIX"
+            echo "package=$DEB_PATH"
+          } > "$RUNNER_TEMP/FilterKitArtifacts/BUILD-INFO.txt"
+
+      - name: Upload DEB artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: FilterKit-${{ matrix.jailbreak }}-0.0.17-deb
+          path: ${{ runner.temp }}/FilterKitArtifacts/*
+          if-no-files-found: error
+          retention-days: 30
