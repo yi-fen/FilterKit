@@ -1,4 +1,4 @@
-# FilterKit 0.0.17 正式版
+# FilterKit 0.0.18 正式版
 
 基于 FilterKit 0.0.15 正式版继续完善 Applications Native 插件部署生命周期。
 
@@ -26,3 +26,10 @@ GitHub Actions 支持分别构建 Rootless 与 roothide DEB：Rootless 使用官
 
 
 构建工作流已调整为两个直接、独立的 Job：`build-rootless` 与 `build-roothide`。根据 workflow_dispatch 输入条件启用，不再设置 `select-targets` 前置 Job，也不再动态生成 matrix。两 Job 复用同一 composite action 的步骤，但分别安装和使用匹配的 Theos。
+
+
+## 0.0.18 注入部署验证修复
+
+- 修复 GNU/coreutils stat 与 Darwin/BSD stat 参数格式不兼容导致的所有者误判。
+- 部署后所有者验证依次尝试 GNU `stat -c` 与 BSD `stat -f`，仅接受严格的数字 `uid:gid` 输出。
+- 将“无法读取所有者”和“所有者确实不是 root:wheel”区分反馈，避免把 stat 文件系统信息误报为文件所有者。

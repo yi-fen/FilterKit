@@ -23,8 +23,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.filterkit.app
         PRODUCT_NAME: FilterKit
-        MARKETING_VERSION: 0.0.17
-        CURRENT_PROJECT_VERSION: 17
+        MARKETING_VERSION: 0.0.18
+        CURRENT_PROJECT_VERSION: 18
         INFOPLIST_KEY_CFBundleDisplayName: FilterKit
         GENERATE_INFOPLIST_FILE: YES
         SWIFT_VERSION: "6.0"

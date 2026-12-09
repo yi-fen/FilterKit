@@ -166,11 +166,34 @@ public struct FileDeployer {
                 throw PluginInstallError.fileVerificationFailed("文件检查失败（test \(flag)）：\(path)")
             }
         }
-        let ownership = try executor.runCaptureFirstAvailable(statCandidates, arguments: ["-f", "%u:%g", path])
-        let ownerText = ownership.1.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard ownership.0 == 0, let owner = DeployedFileOwnership.parse(ownerText),
-              owner.uid == 0, owner.gid == 0 else {
-            throw PluginInstallError.fileVerificationFailed("文件所有者不是 root:wheel（实际：\(ownerText.isEmpty ? "未知" : ownerText)）：\(path)")
+        // Bootstrap stat implementations differ: GNU/coreutils and BusyBox use
+        // `-c`, while Darwin/BSD stat uses `-f`. Try the GNU form first (the
+        // Dopamine bootstrap commonly exposes this implementation), then the
+        // BSD form. Do not interpret a successful filesystem report as file
+        // ownership; only accept a strict numeric uid:gid pair.
+        let statArgumentSets = [
+            ["-c", "%u:%g", path],
+            ["-f", "%u:%g", path]
+        ]
+        var parsedOwnership: DeployedFileOwnership?
+        var ownershipDiagnostics: [String] = []
+        for arguments in statArgumentSets {
+            let result = try executor.runCaptureFirstAvailable(statCandidates, arguments: arguments)
+            let output = result.1.trimmingCharacters(in: .whitespacesAndNewlines)
+            if result.0 == 0, let parsed = DeployedFileOwnership.parse(output) {
+                parsedOwnership = parsed
+                break
+            }
+            if !output.isEmpty {
+                ownershipDiagnostics.append(output)
+            }
+        }
+        guard let owner = parsedOwnership else {
+            let diagnostic = ownershipDiagnostics.last ?? "stat 未返回可解析的 uid:gid"
+            throw PluginInstallError.fileVerificationFailed("无法读取文件所有者（已尝试 GNU/BSD stat 格式）：\(diagnostic)：\(path)")
+        }
+        guard owner.uid == 0, owner.gid == 0 else {
+            throw PluginInstallError.fileVerificationFailed("文件所有者不是 root:wheel（实际 uid:gid = \(owner.uid):\(owner.gid)）：\(path)")
         }
     }
 
