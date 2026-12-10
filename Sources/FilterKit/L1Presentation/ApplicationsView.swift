@@ -50,10 +50,6 @@ private final class ApplicationListModel: ObservableObject {
 
 public struct ApplicationsView: View {
     @StateObject private var model = ApplicationListModel()
-    @State private var injectionTargetApplication: ApplicationDescriptor?
-    @State private var showingImporter = false
-    @State private var isBusy = false
-    @State private var installationMessage = ""
 
     public init() {}
 
@@ -89,7 +85,6 @@ public struct ApplicationsView: View {
                                 badges: application.kind == .unknown ? ["未分类"] : []
                             )
                         }
-                        .simultaneousGesture(TapGesture().onEnded { injectionTargetApplication = application })
                     }
                 }
             }
@@ -109,92 +104,16 @@ public struct ApplicationsView: View {
                         Image(systemName: "line.3.horizontal.decrease.circle")
                     }
                 }
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button {
-                        showingImporter = true
-                    } label: {
-                        if isBusy { ProgressView() }
-                        else { Image(systemName: "plus") }
-                    }
-                    .disabled(isBusy)
-                    .accessibilityLabel("注入插件")
-                }
-            }
-            .safeAreaInset(edge: .bottom) {
-                VStack(alignment: .leading, spacing: 5) {
-                    if let injectionTargetApplication {
-                        HStack(spacing: 6) {
-                            Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
-                            Text("目标：\(injectionTargetApplication.displayName)").lineLimit(1)
-                        }
-                        .font(.footnote)
-                    } else {
-                        Text("选择一个应用，再使用右上角 + 注入插件。")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                    }
-                    if !installationMessage.isEmpty {
-                        Text(installationMessage)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(3)
-                    } else if !model.scanMessage.isEmpty {
-                        Text(model.scanMessage)
-                            .font(.caption2)
-                            .foregroundStyle(.tertiary)
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal)
-                .padding(.vertical, 9)
-                .background(.bar)
-            }
-            .fileImporter(isPresented: $showingImporter, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
-                handleSelection(result)
             }
             .task { await model.refresh(force: true) }
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
                 // Reconcile after returning from Settings or an installer; bypass the throttle.
                 Task { await model.refresh(force: true) }
             }
-            .onChange(of: model.applications) { updatedApplications in
-                if let injectionTargetApplication {
-                    self.injectionTargetApplication = updatedApplications.first {
-                        $0.bundleIdentifier == injectionTargetApplication.bundleIdentifier
-                    }
-                }
-            }
         }
     }
 
-    private func handleSelection(_ result: Result<[URL], Error>) {
-        guard case let .success(urls) = result, !urls.isEmpty else {
-            if case let .failure(error) = result { installationMessage = error.localizedDescription }
-            return
-        }
-        let scopedURLs = urls.map { ($0, $0.startAccessingSecurityScopedResource()) }
-        let selectedURLs = scopedURLs.map(\.0)
-        let targetBundleIdentifier = injectionTargetApplication?.bundleIdentifier
-        isBusy = true
-        installationMessage = "正在识别并处理 \(selectedURLs.count) 个文件…"
 
-        Task.detached(priority: .userInitiated) {
-            let results = PluginInstallationService().install(selectedURLs, targetBundleIdentifier: targetBundleIdentifier)
-            for (url, scoped) in scopedURLs where scoped { url.stopAccessingSecurityScopedResource() }
-            let output = results.map { result in
-                let status = result.status == .failed ? "失败" : (result.status == .deployed ? "文件已部署·等待目标应用重新启动（尚未确认运行时加载）" : "已安装")
-                let paths = result.installedPaths.isEmpty ? "" : "\n" + result.installedPaths.joined(separator: "\n")
-                return "[\(status)] \(result.pluginIdentifier)：\(result.message)\(paths)"
-            }.joined(separator: "\n\n")
-            await MainActor.run {
-                installationMessage = output.isEmpty ? "所选文件没有需要处理的插件。" : output
-                isBusy = false
-                if results.contains(where: { $0.status != .failed }) {
-                    NotificationCenter.default.post(name: .filterKitPluginInventoryDidChange, object: nil)
-                }
-            }
-        }
-    }
 }
 
 @MainActor
@@ -239,6 +158,7 @@ private struct ApplicationDetailView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
+                applicationMetadataSection
 
                 if !installationMessage.isEmpty {
                     Section("注入结果") {
@@ -297,6 +217,38 @@ private struct ApplicationDetailView: View {
             .onReceive(NotificationCenter.default.publisher(for: .filterKitPluginInventoryDidChange)) { _ in
                 reloadPlugins()
             }
+    }
+
+    private var applicationMetadataSection: some View {
+        let info = applicationInfo
+        return Section("应用信息") {
+            metadataRow("应用名称", application.displayName)
+            metadataRow("Bundle ID", application.bundleIdentifier)
+            metadataRow("应用版本", application.shortVersion ?? info["CFBundleShortVersionString"] as? String)
+            metadataRow("构建版本", info["CFBundleVersion"] as? String)
+            metadataRow("可执行文件", info["CFBundleExecutable"] as? String)
+            metadataRow("开发团队", application.teamIdentifier ?? info["TeamIdentifier"] as? String)
+            metadataRow("应用类型", application.applicationType ?? (application.kind == .user ? "User" : application.kind == .system ? "System" : nil))
+            metadataRow("安装路径", application.bundleURL.path)
+        }
+    }
+
+    private var applicationInfo: [String: Any] {
+        let infoURL = application.bundleURL.appendingPathComponent("Info.plist")
+        guard let data = try? Data(contentsOf: infoURL),
+              let root = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any] else { return [:] }
+        return root
+    }
+
+    @ViewBuilder
+    private func metadataRow(_ title: String, _ value: String?) -> some View {
+        if let value = value?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty {
+            HStack(alignment: .top) {
+                Text(title).foregroundStyle(.secondary)
+                Spacer(minLength: 12)
+                Text(value).multilineTextAlignment(.trailing).textSelection(.enabled)
+            }.font(.footnote)
+        }
     }
 
     private func ownershipLabel(_ ownership: PluginOwnership) -> String {

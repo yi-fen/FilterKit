@@ -19,7 +19,7 @@ public struct PluginInspector {
                     try validateFilterPlist(filterData)
                 } else {
                     guard !bundleID.isEmpty else { throw PluginInstallError.targetBundleIdentifierMissing }
-                    filterData = try generatedFilter(bundleID)
+                    filterData = try generatedFilter(bundleID, dylibName: component.dylibURL.lastPathComponent)
                 }
                 components.append(PluginInspectionComponent(
                     pluginIdentifier: component.dylibURL.deletingPathExtension().lastPathComponent,
@@ -58,7 +58,7 @@ public struct PluginInspector {
                 plistURL = sibling
             } else {
                 guard !bundleID.isEmpty else { throw PluginInstallError.targetBundleIdentifierMissing }
-                plist = try generatedFilter(bundleID)
+                plist = try generatedFilter(bundleID, dylibName: url.lastPathComponent)
                 plistURL = nil
             }
             return PluginInspection(sourceURL: url, kind: .dylib, route: .nativeFiles,
@@ -83,7 +83,7 @@ public struct PluginInspector {
                     try validateFilterPlist(filterData)
                 } else {
                     guard !bundleID.isEmpty else { throw PluginInstallError.targetBundleIdentifierMissing }
-                    filterData = try generatedFilter(bundleID)
+                    filterData = try generatedFilter(bundleID, dylibName: staged.dylibURL.lastPathComponent)
                 }
                 return PluginInspection(sourceURL: url, kind: .zip, route: .nativeFiles,
                                         pluginIdentifier: staged.dylibURL.deletingPathExtension().lastPathComponent,
@@ -116,7 +116,31 @@ public struct PluginInspector {
         }
     }
 
-    private func generatedFilter(_ bundleID: String) throws -> Data {
-        try PropertyListSerialization.data(fromPropertyList: ["Filter": ["Bundles": [bundleID]]], format: .xml, options: 0)
+    /// Generates an ElleKit-compatible Filter plus FilterKit management metadata.
+    /// No author/version is fabricated when the source does not provide one.
+    private func generatedFilter(_ bundleID: String, dylibName: String) throws -> Data {
+        let stem = URL(fileURLWithPath: dylibName).deletingPathExtension().lastPathComponent
+        let stableSuffix = ([bundleID, stem].joined(separator: ".").lowercased())
+            .unicodeScalars.map { scalar -> Character in
+                CharacterSet.alphanumerics.contains(scalar) || scalar == "." || scalar == "-"
+                    ? Character(scalar) : "-"
+            }
+        let suffix = String(stableSuffix).trimmingCharacters(in: CharacterSet(charactersIn: ".-"))
+        let identifier = "com.filterkit.native.\(suffix)"
+        let root: [String: Any] = [
+            "Name": stem,
+            "Identifier": identifier,
+            "Filter": ["Bundles": [bundleID]],
+            "FilterKit": [
+                "Managed": true,
+                "SchemaVersion": 1,
+                "Identifier": identifier,
+                "InstallationType": "Native",
+                "OriginalPlist": false,
+                "SourceDylib": dylibName,
+                "TargetBundleIdentifier": bundleID
+            ]
+        ]
+        return try PropertyListSerialization.data(fromPropertyList: root, format: .xml, options: 0)
     }
 }

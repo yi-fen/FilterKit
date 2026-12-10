@@ -65,7 +65,7 @@ public struct PluginInventoryService {
             }
             let owner: PluginOwnership = package == nil ? .filterKit : .dpkg
             result.append(PluginInventoryItem(
-                identifier: pair.identifier,
+                identifier: metadata.identifier ?? pair.identifier,
                 displayName: metadata.name ?? package?.name ?? pair.identifier,
                 dylibURL: pair.dylib,
                 plistURL: pair.plist,
@@ -82,12 +82,15 @@ public struct PluginInventoryService {
         }
     }
 
-    private func parseMetadata(_ data: Data) -> (name: String?, version: String?, author: String?) {
+    private func parseMetadata(_ data: Data) -> (identifier: String?, name: String?, version: String?, author: String?) {
         guard !data.isEmpty,
               let root = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any] else {
-            return (nil, nil, nil)
+            return (nil, nil, nil, nil)
         }
+        let filterKit = root["FilterKit"] as? [String: Any]
+        let isFilterKitManaged = filterKit?["Managed"] as? Bool == true
         return (
+            isFilterKitManaged ? nonEmpty(filterKit?["Identifier"] as? String) : nil,
             nonEmpty(root["Name"] as? String) ?? nonEmpty(root["CFBundleName"] as? String),
             nonEmpty(root["Version"] as? String) ?? nonEmpty(root["CFBundleVersion"] as? String),
             nonEmpty(root["Author"] as? String) ?? nonEmpty(root["Creator"] as? String)

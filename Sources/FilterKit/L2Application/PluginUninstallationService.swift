@@ -61,6 +61,29 @@ public struct PluginUninstallationService {
         NotificationCenter.default.post(name: .filterKitPluginInventoryDidChange, object: nil)
     }
 
+    /// Uninstalls one Plugins-list entry as a unit: a DPKG package or all Native components.
+    public func uninstall(_ entry: PluginInventoryListEntry) throws {
+        if let package = entry.dpkgPackage {
+            try uninstallDPKGPackage(package.identifier)
+            return
+        }
+        let directory = try paths.resolve()
+        var pathsToRemove: [String] = []
+        for component in entry.components {
+            switch dpkgIndex.ownership(of: component.dylibURL, directory: directory) {
+            case .owned(let package):
+                throw PluginInstallError.commandFailed("组件 \(component.displayName) 属于 DPKG 软件包 \(package.identifier)，不能按 Native 文件组直接删除。")
+            case .unknown, .notOwned:
+                break
+            }
+            pathsToRemove.append(component.dylibURL.standardizedFileURL.path)
+            pathsToRemove.append(component.plistURL.standardizedFileURL.path)
+        }
+        guard !pathsToRemove.isEmpty else { throw PluginInstallError.unsupportedInput }
+        try deployer.remove(installedPaths: pathsToRemove, from: directory)
+        NotificationCenter.default.post(name: .filterKitPluginInventoryDidChange, object: nil)
+    }
+
     public func uninstall(_ plugin: PluginInventoryItem) throws {
         switch Self.decision(for: plugin) {
         case .dpkgPackage(let identifier): try uninstallDPKGPackage(identifier)

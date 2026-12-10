@@ -1,4 +1,4 @@
-# FilterKit 0.0.24 正式版
+# FilterKit 0.0.25 正式版
 
 本版本以 `FilterKit-0.0.17-CI-Fix4` 原始源码为唯一基线，重新实现插件扫描、DPKG 归属识别和卸载管理，不导入 0.18～0.21 的扫描/安装记录兼容逻辑。
 
@@ -23,9 +23,13 @@
 
 保持既定六层逻辑架构、单一主工程、Rootless/roothide 双构建；不支持 Rootful，不增加 Helper 或常驻 RootDaemon。在线构建使用 macOS Runner、匹配的 Theos 发行版和 ldid 签名。
 
-## 0.0.24 更新
+## 0.0.25 更新
 - Applications 与 Plugins 共用进程内 LaunchServices 应用清单，应用扫描结果一次性发布。
 - DPKG 插件在保留 DPKG 软件包管理权的同时，可对已关联普通用户 APP 编辑扩展关联。
 - ZIP 支持多个 dylib/plist 组件批量 Native 部署；合法 DEB 始终走 DPKG。
 - Native 插件按唯一独占 APP 分组，组内插件仍独立管理。
-- 应用详情改为导航页面。
+- DPKG 与 Native 统一进入同一个插件详情页面，所有组件在第一页平铺；每个组件独立显示关联并管理扩展关联。
+- 插件详情底部只有一个卸载按钮：DPKG 按 Package ID 整包卸载，Native 按当前列表条目批量卸载全部组件。
+- Native 缺少 plist 时自动生成 ElleKit Filter 与 FilterKit 管理元数据，提供稳定 Identifier、名称、来源文件和目标 APP 信息；不伪造未知版本或作者。
+- 删除 Applications 列表右上角“+”注入入口及列表页目标 APP 暂存逻辑；注入仅从明确打开的应用详情发起。
+- 应用详情增加应用版本、构建版本、可执行文件、团队标识、应用类型和安装路径等信息。

@@ -15,6 +15,13 @@ final class PluginInspectorTests: XCTestCase {
         let root = try XCTUnwrap(PropertyListSerialization.propertyList(from: plist, options: [], format: nil) as? [String: Any])
         let filter = try XCTUnwrap(root["Filter"] as? [String: Any])
         XCTAssertEqual(filter["Bundles"] as? [String], ["com.example.target"])
+        XCTAssertEqual(root["Name"] as? String, "Demo")
+        let filterKit = try XCTUnwrap(root["FilterKit"] as? [String: Any])
+        XCTAssertEqual(filterKit["Managed"] as? Bool, true)
+        XCTAssertEqual(filterKit["InstallationType"] as? String, "Native")
+        XCTAssertEqual(filterKit["OriginalPlist"] as? Bool, false)
+        XCTAssertEqual(filterKit["TargetBundleIdentifier"] as? String, "com.example.target")
+        XCTAssertEqual(filterKit["Identifier"] as? String, "com.filterkit.native.com.example.target.demo")
     }
 
     func testDebMustHaveArMagic() throws {
