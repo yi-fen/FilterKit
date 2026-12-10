@@ -133,8 +133,16 @@ public struct DPKGInstaller {
     static func stageDebForPrivilegedProcess(_ deb: URL,
                                              temporaryDirectory: URL = FileManager.default.temporaryDirectory) throws -> URL {
         let fileManager = FileManager.default
-        let values = try deb.resourceValues(forKeys: [.isRegularFileKey])
-        guard values.isRegularFile == true else { throw PluginInstallError.invalidDeb }
+        let values = try deb.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+        guard values.isRegularFile == true, values.isSymbolicLink != true else {
+            throw PluginInstallError.invalidDeb
+        }
+        let root = temporaryDirectory.standardizedFileURL.path
+        let candidate = deb.standardizedFileURL.path
+        let prefix = root.hasSuffix("/") ? root : root + "/"
+        // AuthorizedInputStager has already copied picker/provider input into this
+        // private workspace. Reuse it; external callers still receive a safe copy.
+        if candidate.hasPrefix(prefix) { return deb }
         let destination = temporaryDirectory.appendingPathComponent("filterkit-\(UUID().uuidString)-\(deb.lastPathComponent)")
         try fileManager.copyItem(at: deb, to: destination)
         return destination

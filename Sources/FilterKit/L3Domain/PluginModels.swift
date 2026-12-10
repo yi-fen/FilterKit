@@ -45,7 +45,7 @@ public struct PluginInspection: Sendable, Equatable {
 }
 
 public enum PluginInstallStatus: String, Sendable, Equatable {
-    case deployed, installedByDPKG, failed
+    case deployed, installedByDPKG, skippedDuplicate, failed
 }
 
 public struct PluginInstallResult: Sendable, Equatable {

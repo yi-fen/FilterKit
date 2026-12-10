@@ -132,11 +132,17 @@ private struct ApplicationDetailView: View {
 
     var body: some View {
         List {
-                // Application identity and metadata are intentionally the first
-                // module; injection actions are presented immediately below it.
-                applicationMetadataSection
-
-                Section("注入") {
+                Section {
+                    HStack(spacing: 12) {
+                        ApplicationIconView(bundleIdentifier: application.bundleIdentifier)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(application.displayName).font(.headline)
+                            Text(application.bundleIdentifier)
+                                .font(.caption).foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                        }
+                    }
+                    .padding(.vertical, 5)
                     Button {
                         showingImporter = true
                     } label: {
@@ -152,6 +158,7 @@ private struct ApplicationDetailView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
+                applicationMetadataSection
 
                 if !installationMessage.isEmpty {
                     Section("注入结果") {
@@ -215,16 +222,8 @@ private struct ApplicationDetailView: View {
     private var applicationMetadataSection: some View {
         let info = applicationInfo
         return Section("应用信息") {
-            HStack(spacing: 12) {
-                ApplicationIconView(bundleIdentifier: application.bundleIdentifier)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(application.displayName).font(.headline)
-                    Text(application.bundleIdentifier)
-                        .font(.caption).foregroundStyle(.secondary)
-                        .textSelection(.enabled)
-                }
-            }
-            .padding(.vertical, 5)
+            metadataRow("应用名称", application.displayName)
+            metadataRow("Bundle ID", application.bundleIdentifier)
             metadataRow("应用版本", application.shortVersion ?? info["CFBundleShortVersionString"] as? String)
             metadataRow("构建版本", info["CFBundleVersion"] as? String)
             metadataRow("可执行文件", info["CFBundleExecutable"] as? String)
@@ -299,29 +298,27 @@ private struct ApplicationDetailView: View {
             if case let .failure(error) = result { installationMessage = error.localizedDescription }
             return
         }
+        let scopedURLs = urls.map { ($0, $0.startAccessingSecurityScopedResource()) }
         isInstalling = true
-        installationMessage = "正在读取并识别插件，准备部署到 \(application.displayName)…"
+        installationMessage = "正在识别插件，并准备部署到 \(application.displayName)…"
         let targetBundleIdentifier = application.bundleIdentifier
 
         Task.detached(priority: .userInitiated) {
-            let results: [PluginInstallResult]
-            do {
-                // The document provider URL is read-only. Snapshot it into FilterKit's
-                // private temporary workspace while its security scope and file
-                // coordination are active; deployment never attempts to write back
-                // into the provider's Documents/container directory.
-                results = try ExternalFileAccessService().withLocalSnapshots(urls) { localURLs in
-                    PluginInstallationService().install(
-                        localURLs,
-                        targetBundleIdentifier: targetBundleIdentifier
-                    )
-                }
-            } catch {
-                results = [PluginInstallResult(status: .failed,
-                    pluginIdentifier: "文件读取", message: error.localizedDescription)]
+            let results = PluginInstallationService().install(
+                scopedURLs.map(\.0),
+                targetBundleIdentifier: targetBundleIdentifier
+            )
+            for (url, scoped) in scopedURLs where scoped {
+                url.stopAccessingSecurityScopedResource()
             }
             let output = results.map { result in
-                let status = result.status == .failed ? "失败" : (result.status == .deployed ? "文件已部署·等待目标应用重新启动（尚未确认运行时加载）" : "已安装")
+                let status: String
+                switch result.status {
+                case .failed: status = "失败"
+                case .deployed: status = "文件已部署·等待目标应用重新启动（尚未确认运行时加载）"
+                case .installedByDPKG: status = "已安装"
+                case .skippedDuplicate: status = "重复项已跳过"
+                }
                 let ownership = result.status == .installedByDPKG ? "DPKG" : "FilterKit Native"
                 let paths = result.installedPaths.isEmpty ? "" : "\n" + result.installedPaths.joined(separator: "\n")
                 return "[\(status)] \(result.pluginIdentifier) · \(ownership)：\(result.message)\(paths)"

@@ -106,4 +106,43 @@ final class ApplicationPluginServiceTests: XCTestCase {
         XCTAssertTrue(try service.plugins(for: application)[0].isEnabledForApplication)
     }
 
+    func testAddingOriginalAssociationDoesNotCreateRedundantExtensionRecord() throws {
+        let (root, injection, state) = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let service = ApplicationPluginService(stateDirectory: state, injectionDirectoryURL: injection)
+        let reference = PluginFileReference(identifier: "Example",
+            dylibURL: injection.appendingPathComponent("Example.dylib"),
+            plistURL: injection.appendingPathComponent("Example.plist"), isFilterKitManaged: true)
+        try service.setExtendedAssociation(true, plugin: reference, for: app("com.example.first"))
+        XCTAssertTrue(try service.associationSnapshot(for: reference).extendedBundleIdentifiers.isEmpty)
+    }
+
+    func testRepeatedAssociationAddIsIdempotent() throws {
+        let (root, injection, state) = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let service = ApplicationPluginService(stateDirectory: state, injectionDirectoryURL: injection)
+        let reference = PluginFileReference(identifier: "Example",
+            dylibURL: injection.appendingPathComponent("Example.dylib"),
+            plistURL: injection.appendingPathComponent("Example.plist"), isFilterKitManaged: true)
+        try service.setExtendedAssociation(true, plugin: reference, for: app("com.example.second"))
+        let first = try Data(contentsOf: reference.plistURL)
+        try service.setExtendedAssociation(true, plugin: reference, for: app("com.example.second"))
+        let second = try Data(contentsOf: reference.plistURL)
+        XCTAssertEqual(first, second)
+        XCTAssertEqual(try service.associationSnapshot(for: reference).extendedBundleIdentifiers,
+                       ["com.example.second"])
+    }
+
+    func testInvalidBundleIdentifierIsRejectedBeforeMutation() throws {
+        let (root, injection, state) = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let service = ApplicationPluginService(stateDirectory: state, injectionDirectoryURL: injection)
+        let reference = PluginFileReference(identifier: "Example",
+            dylibURL: injection.appendingPathComponent("Example.dylib"),
+            plistURL: injection.appendingPathComponent("Example.plist"), isFilterKitManaged: true)
+        XCTAssertThrowsError(try service.setExtendedAssociation(true, plugin: reference,
+            for: app("invalid bundle id")))
+        XCTAssertTrue(try service.associationSnapshot(for: reference).extendedBundleIdentifiers.isEmpty)
+    }
+
 }

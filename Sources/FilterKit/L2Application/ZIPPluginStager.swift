@@ -53,6 +53,11 @@ public struct ZIPPluginStager {
     public init() {}
 
     public func stage(_ url: URL) throws -> StagedZIPPlugin {
+        #if canImport(Darwin)
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        #endif
+
         let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
         guard values.isRegularFile == true, values.isSymbolicLink != true,
               let fileSize = values.fileSize, fileSize >= 22, fileSize <= maximumArchiveSize else {

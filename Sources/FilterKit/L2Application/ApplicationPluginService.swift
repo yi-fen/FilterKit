@@ -5,7 +5,7 @@ import Foundation
 /// FilterKit extension associations are stored separately and merged into the
 /// effective ElleKit Filter.Bundles configuration for FilterKit-managed files.
 public struct ApplicationPluginService {
-    private struct OverrideRecord: Codable, Sendable {
+    private struct OverrideRecord: Codable, Sendable, Equatable {
         var originalPlist: Data
         var disabledBundleIdentifiers: Set<String>
         var disabledExecutableNames: Set<String>
@@ -36,13 +36,18 @@ public struct ApplicationPluginService {
     private let fileManager: FileManager
     private let stateDirectory: URL
     private let injectionDirectoryURL: URL?
+    private let nativeExecutor: NativeDeploymentExecutor
+    private let mutationLock: NSRecursiveLock
 
     public init(paths: InjectionPathProvider = .init(),
                 fileManager: FileManager = .default, stateDirectory: URL? = nil,
-                injectionDirectoryURL: URL? = nil) {
+                injectionDirectoryURL: URL? = nil,
+                nativeExecutor: NativeDeploymentExecutor = .init()) {
         self.paths = paths
         self.fileManager = fileManager
         self.injectionDirectoryURL = injectionDirectoryURL
+        self.nativeExecutor = nativeExecutor
+        self.mutationLock = NSRecursiveLock()
         if let stateDirectory {
             self.stateDirectory = stateDirectory
         } else {
@@ -135,13 +140,21 @@ public struct ApplicationPluginService {
     public func setExtendedAssociation(_ associated: Bool, plugin: PluginFileReference,
                                        for application: ApplicationDescriptor) throws {
         guard application.kind == .user else { throw ApplicationPluginControlError.notFilterKitManaged }
+        let bundleIdentifier = application.bundleIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard Self.isValidBundleIdentifier(bundleIdentifier) else {
+            throw ApplicationPluginControlError.writeFailed("目标应用 Bundle ID 无效，未修改插件配置。")
+        }
         try mutate(plugin: plugin) { record, baselineBundles in
             if associated {
-                record.extendedBundleIdentifiers.insert(application.bundleIdentifier)
+                // An original exclusive association already includes this app; do
+                // not create a redundant FilterKit extension record for it.
+                if !baselineBundles.contains(bundleIdentifier) {
+                    record.extendedBundleIdentifiers.insert(bundleIdentifier)
+                }
             } else {
-                record.extendedBundleIdentifiers.remove(application.bundleIdentifier)
-                if !baselineBundles.contains(application.bundleIdentifier) {
-                    record.disabledBundleIdentifiers.remove(application.bundleIdentifier)
+                record.extendedBundleIdentifiers.remove(bundleIdentifier)
+                if !baselineBundles.contains(bundleIdentifier) {
+                    record.disabledBundleIdentifiers.remove(bundleIdentifier)
                 }
             }
         }
@@ -170,20 +183,29 @@ public struct ApplicationPluginService {
 
     private func mutate(plugin: PluginFileReference,
                         update: (inout OverrideRecord, [String]) throws -> Void) throws {
+        mutationLock.lock()
+        defer { mutationLock.unlock() }
+
         // File ownership controls installation, upgrade and removal, not association
-        // policy. DPKG-owned plists may be updated through the same reversible
-        // OverrideRecord path; the original bytes remain the authoritative baseline.
+        // policy. DPKG-owned plists may be updated through this reversible override path.
         guard fileManager.fileExists(atPath: plugin.dylibURL.path),
               fileManager.fileExists(atPath: plugin.plistURL.path) else {
             throw ApplicationPluginControlError.pluginFilesMissing
         }
 
         let currentData = try Data(contentsOf: plugin.plistURL)
+        guard let currentRoot = try? PropertyListSerialization.propertyList(from: currentData, options: [], format: nil) as? [String: Any],
+              currentRoot["Filter"] is [String: Any] else {
+            throw ApplicationPluginControlError.invalidFilter
+        }
+
+        let stateURL = overrideURL(plugin.identifier)
+        let previousStateData = try? Data(contentsOf: stateURL)
         var record = loadOverride(identifier: plugin.identifier)
             ?? OverrideRecord(originalPlist: currentData)
-        // DPKG upgrades may replace a package-owned plist while the extension
-        // override record survives. Detect that replacement and rebase our saved
-        // extension policy on the new package-provided original configuration.
+
+        // If a DPKG upgrade replaced its plist, rebase the saved association policy
+        // onto the package's new original bytes while preserving extension intent.
         if let expectedCurrent = try? effectivePlist(from: record.originalPlist, record: record),
            currentData != expectedCurrent {
             record.originalPlist = currentData
@@ -193,38 +215,65 @@ public struct ApplicationPluginService {
         guard let baselineBundles = bundles(from: record.originalPlist) else {
             throw ApplicationPluginControlError.unsupportedFilter
         }
+        let oldRecord = record
         try update(&record, baselineBundles)
+        guard record != oldRecord else { return } // Idempotent add/remove; no disk write.
+
+        let output = try effectivePlist(from: record.originalPlist, record: record)
+        guard let outputRoot = try? PropertyListSerialization.propertyList(from: output, options: [], format: nil) as? [String: Any],
+              outputRoot["Filter"] is [String: Any] else {
+            throw ApplicationPluginControlError.invalidFilter
+        }
 
         do {
-            let output = try effectivePlist(from: record.originalPlist, record: record)
             try fileManager.createDirectory(at: stateDirectory, withIntermediateDirectories: true)
-            let recordURL = overrideURL(plugin.identifier)
-            let previousRecordData = try? Data(contentsOf: recordURL)
-            // Persist policy first, then publish the effective plist using persona
-            // 99. If deployment fails, restore the previous policy record.
+            try nativeExecutor.replaceConfiguration(output, at: plugin.plistURL)
+            // Verify the visible destination independently of the writer's own
+            // staging checks before committing FilterKit's reversible state record.
+            guard try Data(contentsOf: plugin.plistURL) == output else {
+                throw PluginInstallError.fileVerificationFailed(plugin.plistURL.path)
+            }
             try saveOverride(record, identifier: plugin.identifier)
-            do {
-                let directoryPath = try injectionDirectoryURL?.standardizedFileURL.path ?? paths.resolve().path
-                try FileDeployer().replacePlist(data: output, at: plugin.plistURL, inDirectory: directoryPath)
-            } catch {
-                if let previousRecordData {
-                    try? previousRecordData.write(to: recordURL, options: .atomic)
-                } else {
-                    try? fileManager.removeItem(at: recordURL)
-                }
-                // If the privileged publish reached the destination before a later
-                // verification failed, restore the exact pre-edit plist as well.
-                do {
-                    let directoryPath = try injectionDirectoryURL?.standardizedFileURL.path ?? paths.resolve().path
-                    try FileDeployer().replacePlist(data: currentData, at: plugin.plistURL, inDirectory: directoryPath)
-                } catch {
-                    throw ApplicationPluginControlError.writeFailed("关联写入失败：\(error.localizedDescription)；原配置恢复也失败，请重新打开插件详情检查")
-                }
-                throw error
+            guard loadOverride(identifier: plugin.identifier) == record else {
+                throw PluginInstallError.fileVerificationFailed(stateURL.path)
             }
             NotificationCenter.default.post(name: .filterKitPluginInventoryDidChange, object: plugin.identifier)
         } catch {
-            throw ApplicationPluginControlError.writeFailed(error.localizedDescription)
+            let originalFailure = error.localizedDescription
+            var restorationFailures: [String] = []
+            do {
+                try nativeExecutor.replaceConfiguration(currentData, at: plugin.plistURL)
+                guard try Data(contentsOf: plugin.plistURL) == currentData else {
+                    throw PluginInstallError.fileVerificationFailed(plugin.plistURL.path)
+                }
+            } catch { restorationFailures.append("恢复原始 Plist 失败：\(error.localizedDescription)") }
+
+            do {
+                if let previousStateData {
+                    try fileManager.createDirectory(at: stateDirectory, withIntermediateDirectories: true)
+                    try previousStateData.write(to: stateURL, options: .atomic)
+                    guard try Data(contentsOf: stateURL) == previousStateData else {
+                        throw PluginInstallError.fileVerificationFailed(stateURL.path)
+                    }
+                } else if fileManager.fileExists(atPath: stateURL.path) {
+                    try fileManager.removeItem(at: stateURL)
+                }
+            } catch { restorationFailures.append("恢复 FilterKit 关联记录失败：\(error.localizedDescription)") }
+
+            if restorationFailures.isEmpty {
+                throw ApplicationPluginControlError.writeFailed("\(originalFailure)；原始 Plist 和关联记录均已恢复。")
+            }
+            throw ApplicationPluginControlError.writeFailed(
+                "\(originalFailure)；\(restorationFailures.joined(separator: "；")) 请检查 Tweakinject 配置及 FilterKit 关联备份。")
+        }
+    }
+
+    private static func isValidBundleIdentifier(_ value: String) -> Bool {
+        guard !value.isEmpty, value.count <= 255,
+              !value.contains(where: { $0.isWhitespace || $0.isNewline }) else { return false }
+        let parts = value.split(separator: ".", omittingEmptySubsequences: false)
+        return parts.count >= 2 && parts.allSatisfy { part in
+            !part.isEmpty && part.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") }
         }
     }
 
@@ -239,7 +288,12 @@ public struct ApplicationPluginService {
 
     private func saveOverride(_ record: OverrideRecord, identifier: String) throws {
         let data = try JSONEncoder().encode(record)
-        try data.write(to: overrideURL(identifier), options: .atomic)
+        let destination = overrideURL(identifier)
+        try fileManager.createDirectory(at: stateDirectory, withIntermediateDirectories: true)
+        try data.write(to: destination, options: .atomic)
+        guard try Data(contentsOf: destination) == data else {
+            throw PluginInstallError.fileVerificationFailed(destination.path)
+        }
     }
 
     private func executables(from data: Data) -> [String]? {

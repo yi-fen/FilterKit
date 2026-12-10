@@ -137,8 +137,8 @@ runs:
         esac
         dpkg-deb --contents "$DEB_PATH"
         mkdir -p "$RUNNER_TEMP/FilterKitArtifacts"
-        cp "$DEB_PATH" "$RUNNER_TEMP/FilterKitArtifacts/FilterKit-${JAILBREAK_TARGET}-0.0.28.deb"
-        shasum -a 256 "$RUNNER_TEMP/FilterKitArtifacts/FilterKit-${JAILBREAK_TARGET}-0.0.28.deb" | tee "$RUNNER_TEMP/FilterKitArtifacts/SHA256SUMS.txt"
+        cp "$DEB_PATH" "$RUNNER_TEMP/FilterKitArtifacts/FilterKit-${JAILBREAK_TARGET}-0.1.3.deb"
+        shasum -a 256 "$RUNNER_TEMP/FilterKitArtifacts/FilterKit-${JAILBREAK_TARGET}-0.1.3.deb" | tee "$RUNNER_TEMP/FilterKitArtifacts/SHA256SUMS.txt"
         {
           echo "target=$JAILBREAK_TARGET"
           echo "theos_repository=$THEOS_REPOSITORY"
@@ -150,7 +150,7 @@ runs:
     - name: Upload DEB artifact
       uses: actions/upload-artifact@v7
       with:
-        name: FilterKit-${{ inputs.jailbreak-target }}-0.0.28-deb
+        name: FilterKit-${{ inputs.jailbreak-target }}-0.1.3-deb
         path: ${{ runner.temp }}/FilterKitArtifacts/*
         if-no-files-found: error
         retention-days: 30

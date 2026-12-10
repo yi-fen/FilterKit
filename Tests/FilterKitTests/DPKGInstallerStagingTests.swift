@@ -19,6 +19,19 @@ final class DPKGInstallerStagingTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: staged), contents)
     }
 
+
+    func testReusesDebAlreadyInsideAuthorizedTemporaryWorkspace() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("already-staged.deb")
+        try Data("!<arch>\n".utf8).write(to: source)
+
+        let staged = try DPKGInstaller.stageDebForPrivilegedProcess(source, temporaryDirectory: FileManager.default.temporaryDirectory)
+        XCTAssertEqual(staged.standardizedFileURL, source.standardizedFileURL)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: source.path))
+    }
+
     func testRejectsNonRegularDEBInput() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
