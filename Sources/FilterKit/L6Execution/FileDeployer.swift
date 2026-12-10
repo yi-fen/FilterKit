@@ -94,6 +94,49 @@ public struct FileDeployer {
         return [destinationDylib.path, destinationPlist.path]
     }
 
+    /// Replaces an existing ElleKit plist through the same verified persona-99
+    /// execution path used by Native deployment. The app process never writes to
+    /// the protected injection directory directly.
+    public func replacePlist(data: Data, at destination: URL, inDirectory directoryPath: String) throws {
+        let root = URL(fileURLWithPath: directoryPath).standardizedFileURL.path
+        #if !canImport(Darwin)
+        // Host-side unit-test implementation only. iOS production always uses the
+        // persona-99 branch below; Linux has no Darwin persona API.
+        try data.write(to: destination, options: .atomic)
+        return
+        #else
+        let target = destination.standardizedFileURL
+        guard target.deletingLastPathComponent().path == root,
+              target.pathExtension.lowercased() == "plist" else {
+            throw PluginInstallError.commandFailed("扩展关联目标不在当前 ElleKit 插件目录")
+        }
+
+        let manager = FileManager.default
+        let token = UUID().uuidString
+        let local = manager.temporaryDirectory.appendingPathComponent("FilterKit-Association-\(token).plist")
+        let remote = URL(fileURLWithPath: root).appendingPathComponent(".\(target.lastPathComponent).filterkit-\(token).tmp")
+        defer {
+            try? manager.removeItem(at: local)
+            try? command("rm", ["-f", remote.path])
+        }
+        try data.write(to: local, options: .atomic)
+        _ = try executor.verifyRootIdentity(using: commands.candidates(named: "id"))
+        let test = commands.candidates(named: "test")
+        guard try executor.runFirstAvailable(test, arguments: ["-d", root]) == 0,
+              try executor.runFirstAvailable(test, arguments: ["-w", root]) == 0 else {
+            throw PluginInstallError.privilegeExecutionUnavailable("persona 99 无法写入 ElleKit 插件目录")
+        }
+        try command("cp", ["-f", local.path, remote.path])
+        try command("chown", ["0:0", remote.path])
+        try command("chmod", ["0644", remote.path])
+        let cmp = commands.candidates(named: "cmp")
+        try verifyIdentical(cmp, source: local.path, destination: remote.path)
+        try command("mv", ["-f", remote.path, target.path])
+        try verifyIdentical(cmp, source: local.path, destination: target.path)
+        try verifyPublishedFile(target.path, executable: false)
+        #endif
+    }
+
     public func remove(installedPaths: [String], from directory: InjectionDirectory) throws {
         let root = URL(fileURLWithPath: directory.path).standardizedFileURL.path
         let paths = Array(Set(installedPaths)).sorted()

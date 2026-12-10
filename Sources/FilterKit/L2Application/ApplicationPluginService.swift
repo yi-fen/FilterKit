@@ -198,11 +198,32 @@ public struct ApplicationPluginService {
         do {
             let output = try effectivePlist(from: record.originalPlist, record: record)
             try fileManager.createDirectory(at: stateDirectory, withIntermediateDirectories: true)
-            try output.write(to: plugin.plistURL, options: .atomic)
+            let recordURL = overrideURL(plugin.identifier)
+            let previousRecordData = try? Data(contentsOf: recordURL)
+            // Persist policy first, then publish the effective plist using persona
+            // 99. If deployment fails, restore the previous policy record.
             try saveOverride(record, identifier: plugin.identifier)
+            do {
+                let directoryPath = try injectionDirectoryURL?.standardizedFileURL.path ?? paths.resolve().path
+                try FileDeployer().replacePlist(data: output, at: plugin.plistURL, inDirectory: directoryPath)
+            } catch {
+                if let previousRecordData {
+                    try? previousRecordData.write(to: recordURL, options: .atomic)
+                } else {
+                    try? fileManager.removeItem(at: recordURL)
+                }
+                // If the privileged publish reached the destination before a later
+                // verification failed, restore the exact pre-edit plist as well.
+                do {
+                    let directoryPath = try injectionDirectoryURL?.standardizedFileURL.path ?? paths.resolve().path
+                    try FileDeployer().replacePlist(data: currentData, at: plugin.plistURL, inDirectory: directoryPath)
+                } catch {
+                    throw ApplicationPluginControlError.writeFailed("关联写入失败：\(error.localizedDescription)；原配置恢复也失败，请重新打开插件详情检查")
+                }
+                throw error
+            }
             NotificationCenter.default.post(name: .filterKitPluginInventoryDidChange, object: plugin.identifier)
         } catch {
-            try? currentData.write(to: plugin.plistURL, options: .atomic)
             throw ApplicationPluginControlError.writeFailed(error.localizedDescription)
         }
     }

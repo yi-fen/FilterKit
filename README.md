@@ -1,4 +1,4 @@
-# FilterKit 0.0.26 正式版
+# FilterKit 0.0.27 正式版
 
 本版本以 `FilterKit-0.0.17-CI-Fix4` 原始源码为唯一基线，重新实现插件扫描、DPKG 归属识别和卸载管理，不导入 0.18～0.21 的扫描/安装记录兼容逻辑。
 
@@ -22,6 +22,15 @@
 ## 架构与构建
 
 保持既定六层逻辑架构、单一主工程、Rootless/roothide 双构建；不支持 Rootful，不增加 Helper 或常驻 RootDaemon。在线构建使用 macOS Runner、匹配的 Theos 发行版和 ldid 签名。
+
+
+## 0.0.27 外部文件访问与特权写入修复
+
+- 新增统一外部文件协调读取和私有暂存入口，支持文件选择器提供的外部容器 URL；后续安装流程只使用 FilterKit 私有副本。
+- 统一由导入入口管理 Security Scope，避免 ZIP 处理器重复开启/关闭访问权限。
+- 扩展关联修改改走 persona 99 特权文件替换、原子发布和内容验证，不再由 APP 进程直接写 TweakInject。
+- 关联策略与 plist 发布增加失败恢复。
+- 在线手动构建改为单一目标 job，只构建所选 Rootless 或 RootHide，不再并行生成两个 DEB。
 
 ## 0.0.26 更新
 - Applications 与 Plugins 共用进程内 LaunchServices 应用清单，应用扫描结果一次性发布。
