@@ -315,7 +315,7 @@ private struct ApplicationDetailView: View {
             let results: [PluginInstallResult]
             do {
                 // Keep coordinated read access alive through inspection and the
-                // single app-private handoff needed by the persona-99 deployer.
+                // direct stream into the persona-99 receiver in ElleKit's directory.
                 results = try ExternalFileAccessService().withCoordinatedReads(urls) { coordinatedURLs in
                     PluginInstallationService().install(
                         coordinatedURLs,

@@ -1,6 +1,6 @@
-# FilterKit 0.0.27 正式版
+# FilterKit 0.0.28 正式版
 
-本版本以 `FilterKit-0.0.17-CI-Fix4` 原始源码为唯一基线，重新实现插件扫描、DPKG 归属识别和卸载管理，不导入 0.18～0.21 的扫描/安装记录兼容逻辑。
+本版本基于 `FilterKit 0.0.27 正式版` 源码迭代，保留既有六层架构、插件扫描、DPKG 归属与 Native 管理边界，重点优化外部文件读取到 ElleKit 系统目录的部署执行链。
 
 ## 本轮核心变化
 
@@ -24,10 +24,10 @@
 保持既定六层逻辑架构、单一主工程、Rootless/roothide 双构建；不支持 Rootful，不增加 Helper 或常驻 RootDaemon。在线构建使用 macOS Runner、匹配的 Theos 发行版和 ldid 签名。
 
 
-## 0.0.27 外部文件访问与特权写入修复
+## 0.0.27 外部文件访问与关联特权写入（基线能力）
 
-- 新增统一外部文件协调读取和私有暂存入口，支持文件选择器提供的外部容器 URL；后续安装流程只使用 FilterKit 私有副本。
-- 统一由导入入口管理 Security Scope，避免 ZIP 处理器重复开启/关闭访问权限。
+- 统一外部文件协调读取，Security Scope 由导入入口持有；Native 基线部署仍有 APP 临时交接副本，0.0.28 已移除该中转。
+- ZIP 处理器不再重复管理 Security Scope；文件协调读取在安装调用期间保持有效。
 - 扩展关联修改改走 persona 99 特权文件替换、原子发布和内容验证，不再由 APP 进程直接写 TweakInject。
 - 关联策略与 plist 发布增加失败恢复。
 - 在线手动构建改为单一目标 job，只构建所选 Rootless 或 RootHide，不再并行生成两个 DEB。
@@ -58,3 +58,11 @@
 ### RootHide 转换兼容边界
 
 本版采用 Patcher Direct 转换路径：迁移 `/var/jb` payload、将其余根文件系统 payload 放入 `rootfs/`、转换 Mach-O 中 `/var/jb` 绝对依赖和 RPATH、重签名并重打包。尚未实现 Patcher 的 AutoPatches / DynamicPatches 兼容层；含硬编码路径或依赖专用动态补丁的插件，不能仅凭 DEB 转换成功就认定运行兼容。
+
+
+## 0.0.28 Native 直接数据流部署
+- Native Dylib 与生成的 Plist 通过本地 socket 分块传递给 persona 99 接收进程。
+- 移除 Native 正常部署中的 APP 临时文件副本及 `FileManager.copyItem` 中转。
+- 特权进程不直接访问外部容器；普通进程只负责在 Security Scope / NSFileCoordinator 有效期间读取。
+- 保留 ElleKit 目录内临时文件、root:root 权限设置、原子替换和部署后验证。
+- ZIP 解压与 DPKG 管理路径不变。
