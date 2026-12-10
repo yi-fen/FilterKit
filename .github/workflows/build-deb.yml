@@ -1,0 +1,59 @@
+name: FilterKit Rootless and roothide DEB Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Build target (Rootful is intentionally unsupported)
+        required: true
+        type: choice
+        options:
+          - both
+          - rootless
+          - roothide
+        default: both
+      configuration:
+        description: Xcode build configuration
+        required: true
+        type: choice
+        options:
+          - Release
+        default: Release
+
+permissions:
+  contents: read
+
+# Each jailbreak target is an independent job. No select-targets job,
+# generated matrix, or target-selection script is required.
+jobs:
+  build-rootless:
+    name: Build Rootless DEB (official Theos)
+    if: ${{ inputs.target == 'both' || inputs.target == 'rootless' }}
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v7
+      - name: Build Rootless package
+        uses: ./.github/actions/build-deb
+        with:
+          jailbreak-target: rootless
+          theos-repository: https://github.com/theos/theos.git
+          theos-package-scheme: rootless
+          configuration: ${{ inputs.configuration }}
+
+  build-roothide:
+    name: Build roothide DEB (roothide Theos)
+    if: ${{ inputs.target == 'both' || inputs.target == 'roothide' }}
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v7
+      - name: Build roothide package
+        uses: ./.github/actions/build-deb
+        with:
+          jailbreak-target: roothide
+          theos-repository: https://github.com/roothide/theos.git
+          theos-package-scheme: roothide
+          configuration: ${{ inputs.configuration }}
