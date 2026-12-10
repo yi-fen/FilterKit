@@ -46,6 +46,30 @@ final class PluginInspectorTests: XCTestCase {
         XCTAssertEqual(inspection.pluginIdentifier, "Demo")
     }
 
+    func testProviderSnapshotCanBeInspectedAndInstalledThroughLocalZIPPath() throws {
+        let sourceArchive = Bundle.module.url(forResource: "multi-plugin", withExtension: "zip", subdirectory: "Fixtures")!
+        let providerDirectory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: providerDirectory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: providerDirectory) }
+        let providerArchive = providerDirectory.appendingPathComponent("爱奇艺-Plugins-20261210-133524.zip")
+        try FileManager.default.copyItem(at: sourceArchive, to: providerArchive)
+
+        var snapshotPath: String?
+        try ExternalFileAccessService().withLocalSnapshots([providerArchive]) { localURLs in
+            snapshotPath = localURLs[0].path
+            let inspections = try PluginInspector().inspectAll(
+                localURLs[0], targetBundleIdentifier: "com.example.target"
+            )
+            defer { for item in inspections { if let workspace = item.workspaceURL { try? FileManager.default.removeItem(at: workspace) } } }
+            XCTAssertEqual(inspections.count, 1)
+            XCTAssertEqual(inspections[0].additionalComponents.count, 1)
+            XCTAssertEqual(inspections[0].pluginIdentifier, "Alpha")
+        }
+        XCTAssertNotNil(snapshotPath)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: snapshotPath!))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: providerArchive.path))
+    }
+
     func testZIPCanContainMultipleDylibAndPlistPairs() throws {
         let archive = Bundle.module.url(forResource: "multi-plugin", withExtension: "zip", subdirectory: "Fixtures")!
         let staged = try ZIPPluginStager().stage(archive)

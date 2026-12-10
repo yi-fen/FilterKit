@@ -304,21 +304,15 @@ private struct ApplicationDetailView: View {
         let targetBundleIdentifier = application.bundleIdentifier
 
         Task.detached(priority: .userInitiated) {
-            // Start and stop security scopes in the same import task. A false
-            // return is valid for URLs that do not require scoped access.
-            let scopedURLs = urls.map { ($0, $0.startAccessingSecurityScopedResource()) }
-            defer {
-                for (url, scoped) in scopedURLs where scoped {
-                    url.stopAccessingSecurityScopedResource()
-                }
-            }
             let results: [PluginInstallResult]
             do {
-                // Keep coordinated read access alive through inspection and the
-                // direct stream into the persona-99 receiver in ElleKit's directory.
-                results = try ExternalFileAccessService().withCoordinatedReads(urls) { coordinatedURLs in
+                // The document provider URL is read-only. Snapshot it into FilterKit's
+                // private temporary workspace while its security scope and file
+                // coordination are active; deployment never attempts to write back
+                // into the provider's Documents/container directory.
+                results = try ExternalFileAccessService().withLocalSnapshots(urls) { localURLs in
                     PluginInstallationService().install(
-                        coordinatedURLs,
+                        localURLs,
                         targetBundleIdentifier: targetBundleIdentifier
                     )
                 }

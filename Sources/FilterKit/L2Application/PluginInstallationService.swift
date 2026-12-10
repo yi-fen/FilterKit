@@ -10,7 +10,9 @@ public struct PluginInstallationService {
 
     public init(inspector: PluginInspector = .init(), paths: InjectionPathProvider = .init(),
                 deployer: FileDeployer = .init(), dpkg: DPKGInstaller = .init()) {
-        self.inspector = inspector; self.paths = paths; self.deployer = deployer
+        self.inspector = inspector
+        self.paths = paths
+        self.deployer = deployer
         self.dpkg = dpkg
     }
 
@@ -68,11 +70,42 @@ public struct PluginInstallationService {
             }
             let components = [PluginInspectionComponent(pluginIdentifier: inspection.pluginIdentifier,
                 dylibURL: dylib, plistURL: inspection.plistURL, generatedPlist: plist)] + inspection.additionalComponents
+
+            // Resolve the active ElleKit directory once and build one DPKG ownership
+            // index for the entire ZIP/component batch. This avoids repeating path
+            // translation and rescanning status/info/*.list for every Dylib.
+            let directory = try paths.resolve()
+            let destinationURLs = components.map {
+                URL(fileURLWithPath: directory.path)
+                    .appendingPathComponent($0.dylibURL.lastPathComponent).standardizedFileURL
+            }
+            let ownerships = DPKGPackageDatabaseIndex().ownerships(
+                of: destinationURLs, directory: directory
+            )
+
             var results: [PluginInstallResult] = []
-            for component in components {
+            results.reserveCapacity(components.count)
+            for (component, destinationURL) in zip(components, destinationURLs) {
                 do {
-                    results.append(try installNative(dylib: component.dylibURL,
-                        plistData: component.generatedPlist, identifier: component.pluginIdentifier))
+                    if case .owned(let package)? = ownerships[destinationURL.path] {
+                        throw PluginInstallError.destinationAlreadyExists(
+                            "\(destinationURL.path)（由 DPKG 包 \(package.identifier) 管理）"
+                        )
+                    }
+                    let installed = try deployer.deploy(
+                        dylib: component.dylibURL,
+                        plistData: component.generatedPlist,
+                        into: directory
+                    )
+                    guard installed.count >= 2 else {
+                        throw PluginInstallError.fileVerificationFailed(directory.path)
+                    }
+                    results.append(PluginInstallResult(
+                        status: .deployed,
+                        pluginIdentifier: component.pluginIdentifier,
+                        installedPaths: installed,
+                        message: "FilterKit Native 文件部署完成并通过文件验证；重新启动目标应用后由 ElleKit 尝试加载。"
+                    ))
                 } catch {
                     results.append(PluginInstallResult(status: .failed,
                         pluginIdentifier: component.pluginIdentifier, message: error.localizedDescription))
@@ -92,20 +125,4 @@ public struct PluginInstallationService {
             throw PluginInstallError.unsupportedInput
         }
     }
-
-    private func installNative(dylib: URL, plistData: Data, identifier: String) throws -> PluginInstallResult {
-        let directory = try paths.resolve()
-        let dylibPath = URL(fileURLWithPath: directory.path).appendingPathComponent(dylib.lastPathComponent).standardizedFileURL.path
-        let dpkgIndex = DPKGPackageDatabaseIndex()
-        if let package = dpkgIndex.packageOwning(
-            dylibURL: URL(fileURLWithPath: dylibPath), directory: directory) {
-            throw PluginInstallError.destinationAlreadyExists("\(dylibPath)（由 DPKG 包 \(package.identifier) 管理）")
-        }
-        let installed = try deployer.deploy(dylib: dylib, plistData: plistData, into: directory)
-        guard installed.count >= 2 else { throw PluginInstallError.fileVerificationFailed(directory.path) }
-        return PluginInstallResult(status: .deployed, pluginIdentifier: identifier,
-            installedPaths: installed,
-            message: "FilterKit Native 文件部署完成并通过文件验证；重新启动目标应用后由 ElleKit 尝试加载。")
-    }
-
 }
