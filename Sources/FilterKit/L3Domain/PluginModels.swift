@@ -33,19 +33,48 @@ public struct PluginInspection: Sendable, Equatable {
     public let generatedPlist: Data?
     public let workspaceURL: URL?
     public let additionalComponents: [PluginInspectionComponent]
+    /// True only when the integrity engine classified this DEB as an incomplete
+    /// plugin archive with directly extractable plugin members.
+    public let confirmedIncompletePluginDeb: Bool
 
     public init(sourceURL: URL, kind: PluginInputKind, route: PluginInstallRoute?, pluginIdentifier: String,
                 dylibURL: URL? = nil, plistURL: URL? = nil, generatedPlist: Data? = nil,
-                workspaceURL: URL? = nil, additionalComponents: [PluginInspectionComponent] = []) {
+                workspaceURL: URL? = nil, additionalComponents: [PluginInspectionComponent] = [],
+                confirmedIncompletePluginDeb: Bool = false) {
         self.sourceURL = sourceURL; self.kind = kind; self.route = route
         self.pluginIdentifier = pluginIdentifier; self.dylibURL = dylibURL
         self.plistURL = plistURL; self.generatedPlist = generatedPlist; self.workspaceURL = workspaceURL
         self.additionalComponents = additionalComponents
+        self.confirmedIncompletePluginDeb = confirmedIncompletePluginDeb
+    }
+}
+
+
+/// Carries an explicitly eligible RootHide conversion-stage failure back to the
+/// application layer. It is never used for DPKG execution or input inspection.
+public struct RootHideConversionFallbackError: Error, LocalizedError {
+    public enum Stage: Sendable, Equatable {
+        case rootHideConversion
+        case convertedArtifactValidation
+    }
+
+    public let sourceDebURL: URL
+    public let reason: String
+    public let stage: Stage
+
+    public init(sourceDebURL: URL, reason: String, stage: Stage = .rootHideConversion) {
+        self.sourceDebURL = sourceDebURL
+        self.reason = reason
+        self.stage = stage
+    }
+
+    public var errorDescription: String? {
+        "RootHide 转换阶段失败，允许尝试 Native 降级：\(reason)"
     }
 }
 
 public enum PluginInstallStatus: String, Sendable, Equatable {
-    case deployed, installedByDPKG, skippedDuplicate, failed
+    case deployed, installedByDPKG, failed
 }
 
 public struct PluginInstallResult: Sendable, Equatable {

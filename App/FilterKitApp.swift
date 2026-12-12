@@ -11,6 +11,13 @@ struct FilterKitApp: App {
                 PluginsView()
                     .tabItem { Label("Plugins", systemImage: "puzzlepiece.extension") }
             }
+            .task(priority: .utility) {
+                // Recover abandoned workspaces after process termination. The
+                // cleaner skips any workspace protected by a live advisory lease.
+                _ = await Task.detached(priority: .utility) {
+                    AuthorizedInputStager().removeExpiredWorkspaces()
+                }.value
+            }
         }
     }
 }

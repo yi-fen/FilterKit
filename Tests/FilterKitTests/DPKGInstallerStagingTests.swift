@@ -19,33 +19,13 @@ final class DPKGInstallerStagingTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: staged), contents)
     }
 
-
-    func testReusesDebAlreadyInsideAuthorizedTemporaryWorkspace() throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: root) }
-        let source = root.appendingPathComponent("already-staged.deb")
-        try Data("!<arch>\n".utf8).write(to: source)
-
-        let staged = try DPKGInstaller.stageDebForPrivilegedProcess(source, temporaryDirectory: FileManager.default.temporaryDirectory)
-        XCTAssertEqual(staged.standardizedFileURL, source.standardizedFileURL)
-        XCTAssertTrue(FileManager.default.fileExists(atPath: source.path))
-    }
-
     func testRejectsNonRegularDEBInput() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
         XCTAssertThrowsError(try DPKGInstaller.stageDebForPrivilegedProcess(root))
     }
-    func testCompleteDebArchiveMagicIsValidated() throws {
-        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".deb")
-        defer { try? FileManager.default.removeItem(at: file) }
-        try Data("!<arch>\n".utf8).write(to: file)
-        XCTAssertNoThrow(try DPKGInstaller.validateArArchive(file))
-        try Data("not a deb".utf8).write(to: file)
-        XCTAssertThrowsError(try DPKGInstaller.validateArArchive(file))
-    }
+
 
     func testPayloadPathParserRecognizesRootlessJailbreakLayout() {
         let listing = """
@@ -56,6 +36,44 @@ final class DPKGInstallerStagingTests: XCTestCase {
         let paths = DPKGInstaller.parsePayloadPaths(listing)
         XCTAssertTrue(paths.contains("/var/jb/usr/lib/TweakInject/Demo.dylib"))
         XCTAssertTrue(paths.contains("/var/jb/Library/MobileSubstrate/DynamicLibraries/Demo.plist"))
+    }
+
+    func testExtractsConfirmedIncompletePluginDebArMembersWithoutDPKG() throws {
+        func arMember(_ name: String, _ payload: Data) -> Data {
+            let nameField = String((name + "/").prefix(16)).padding(toLength: 16, withPad: " ", startingAt: 0)
+            let header = nameField + "0".padding(toLength: 12, withPad: " ", startingAt: 0)
+                + "0".padding(toLength: 6, withPad: " ", startingAt: 0)
+                + "0".padding(toLength: 6, withPad: " ", startingAt: 0)
+                + "100644".padding(toLength: 8, withPad: " ", startingAt: 0)
+                + String(payload.count).padding(toLength: 10, withPad: " ", startingAt: 0) + "`\n"
+            var member = Data(header.utf8)
+            member.append(payload)
+            if payload.count % 2 == 1 { member.append(0x0A) }
+            return member
+        }
+
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let deb = root.appendingPathComponent("plugin.deb")
+        let dylibBytes = Data([0xCF, 0xFA, 0xED, 0xFE, 1, 2, 3, 4])
+        let plistBytes = try PropertyListSerialization.data(
+            fromPropertyList: ["Filter": ["Bundles": ["com.example.target"]]],
+            format: .xml, options: 0)
+        var archive = Data("!<arch>\n".utf8)
+        archive.append(arMember("Demo.dylib", dylibBytes))
+        archive.append(arMember("Demo.plist", plistBytes))
+        try archive.write(to: deb)
+
+        let report = try DebianPackageIntegrityEngine().inspect(deb)
+        XCTAssertEqual(report.classification, .incompletePluginDeb)
+
+        let extracted = try DPKGInstaller().extractIncompletePluginDebComponents(from: deb)
+        defer { try? FileManager.default.removeItem(at: extracted.workspaceURL) }
+        XCTAssertEqual(extracted.components.count, 1)
+        XCTAssertEqual(try Data(contentsOf: extracted.components[0].dylibURL), dylibBytes)
+        XCTAssertEqual(try Data(contentsOf: XCTUnwrap(extracted.components[0].plistURL)), plistBytes)
     }
 
 }

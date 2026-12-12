@@ -67,7 +67,7 @@ public struct DPKGPackageDatabaseIndex {
             for raw in contents.split(whereSeparator: \.isNewline) {
                 let listedPath = URL(fileURLWithPath: String(raw).trimmingCharacters(in: .whitespacesAndNewlines))
                     .standardizedFileURL.path
-                guard URL(fileURLWithPath: listedPath).pathExtension == "dylib" else { continue }
+                guard ["dylib", "plist"].contains(URL(fileURLWithPath: listedPath).pathExtension.lowercased()) else { continue }
                 for (targetPath, rule) in targetRules {
                     let matches = listedPath == rule.physical || listedPath == rule.canonical
                         || rule.suffixes.contains { listedPath == $0 || listedPath.hasSuffix($0) }

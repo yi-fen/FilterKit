@@ -298,27 +298,19 @@ private struct ApplicationDetailView: View {
             if case let .failure(error) = result { installationMessage = error.localizedDescription }
             return
         }
-        let scopedURLs = urls.map { ($0, $0.startAccessingSecurityScopedResource()) }
+        // PluginInstallationService acquires and releases each security-scoped URL
+        // inside AuthorizedInputStager. Do not hold a second scope in the UI task.
         isInstalling = true
         installationMessage = "正在识别插件，并准备部署到 \(application.displayName)…"
         let targetBundleIdentifier = application.bundleIdentifier
 
         Task.detached(priority: .userInitiated) {
             let results = PluginInstallationService().install(
-                scopedURLs.map(\.0),
+                urls,
                 targetBundleIdentifier: targetBundleIdentifier
             )
-            for (url, scoped) in scopedURLs where scoped {
-                url.stopAccessingSecurityScopedResource()
-            }
             let output = results.map { result in
-                let status: String
-                switch result.status {
-                case .failed: status = "失败"
-                case .deployed: status = "文件已部署·等待目标应用重新启动（尚未确认运行时加载）"
-                case .installedByDPKG: status = "已安装"
-                case .skippedDuplicate: status = "重复项已跳过"
-                }
+                let status = result.status == .failed ? "失败" : (result.status == .deployed ? "文件已部署·等待目标应用重新启动（尚未确认运行时加载）" : "已安装")
                 let ownership = result.status == .installedByDPKG ? "DPKG" : "FilterKit Native"
                 let paths = result.installedPaths.isEmpty ? "" : "\n" + result.installedPaths.joined(separator: "\n")
                 return "[\(status)] \(result.pluginIdentifier) · \(ownership)：\(result.message)\(paths)"

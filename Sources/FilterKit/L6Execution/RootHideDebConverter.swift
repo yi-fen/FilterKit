@@ -3,38 +3,16 @@ import Foundation
 public enum RootHideDebConversionDecision: Equatable {
     case passThrough
     case convert
-    case reject(String)
 
-    /// RootHide Patcher's direct-conversion boundary: only a complete Debian
-    /// package with Rootless arm64 architecture and an actual /var/jb payload is
-    /// converted. Contradictory Rootless paths on unsupported architectures reject.
+    /// Conversion is intentionally narrow: only a pure /var/jb payload in a
+    /// RootHide environment with iphoneos-arm64 is transformed. All other
+    /// complete DEBs remain on the ordinary DPKG path.
     public static func evaluate(environment: JailbreakEnvironment, architecture: String,
-                                containsRootlessPayload: Bool) -> RootHideDebConversionDecision {
+                                payloadLayout: RootlessPayloadLayout) -> RootHideDebConversionDecision {
         let arch = architecture.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-
-        if !containsRootlessPayload {
-            if environment == .rootHide && arch == "iphoneos-arm64" {
-                return .reject("DEB 标记为 iphoneos-arm64，但包内没有 /var/jb/ 文件布局，不能确认是 Rootless 包")
-            }
-            return .passThrough
-        }
-
-        // A payload explicitly rooted at /var/jb is Rootless-layout content.
-        // Never send it unchanged into RootHide when Direct conversion cannot
-        // safely handle its architecture.
-        switch environment {
-        case .rootless:
-            return .passThrough
-        case .unknown:
-            return .reject("无法确认当前越狱环境，拒绝直接安装 Rootless DEB")
-        case .rootful:
-            return .reject("当前不是 RootHide 环境，不能安装 Rootless DEB")
-        case .rootHide:
-            guard arch == "iphoneos-arm64" else {
-                return .reject("RootHide Direct 转换只支持含 /var/jb/ payload 的 iphoneos-arm64 DEB；当前架构：\(architecture)")
-            }
-            return .convert
-        }
+        guard environment == .rootHide, arch == "iphoneos-arm64",
+              payloadLayout == .standardVarJB else { return .passThrough }
+        return .convert
     }
 }
 
@@ -58,16 +36,11 @@ public struct RootHideDebConverter {
     /// caller has successfully validated the complete Debian archive/control data.
     public func convertIfNeeded(_ deb: URL, environment: JailbreakEnvironment,
                                 architecture: String, payloadListing: String) throws -> URL? {
-        let payloadPaths = DPKGInstaller.parsePayloadPaths(payloadListing)
-        let containsRootlessPayload = payloadPaths.contains {
-            $0 == "/var/jb" || $0.hasPrefix("/var/jb/")
-        }
+        let layout = RootlessPayloadLayoutAnalyzer().analyze(payloadListing: payloadListing)
         switch RootHideDebConversionDecision.evaluate(environment: environment,
-            architecture: architecture, containsRootlessPayload: containsRootlessPayload) {
+            architecture: architecture, payloadLayout: layout.layout) {
         case .passThrough:
             return nil
-        case .reject(let reason):
-            throw PluginInstallError.commandFailed(reason)
         case .convert:
             break
         }

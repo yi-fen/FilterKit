@@ -41,10 +41,12 @@ public struct PluginInspector {
         let bundleID = targetBundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         switch url.pathExtension.lowercased() {
         case "deb":
-            let handle = try FileHandle(forReadingFrom: url)
-            defer { try? handle.close() }
-            let header = try handle.read(upToCount: 8) ?? Data()
-            guard header == Data("!<arch>\n".utf8) else { throw PluginInstallError.invalidDeb }
+            let integrity = try DebianPackageIntegrityEngine().inspect(url)
+            guard integrity.classification == .completeDeb else {
+                // Do not send incomplete/unknown .deb files to DPKG. Native extraction
+                // of confirmed plugin payloads is handled by the later unified router.
+                throw PluginInstallError.invalidDeb
+            }
             return PluginInspection(sourceURL: url, kind: .deb, route: .dpkg,
                                     pluginIdentifier: url.deletingPathExtension().lastPathComponent)
         case "dylib":

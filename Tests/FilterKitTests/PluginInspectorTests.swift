@@ -24,10 +24,36 @@ final class PluginInspectorTests: XCTestCase {
         XCTAssertEqual(filterKit["Identifier"] as? String, "com.filterkit.native.com.example.target.demo")
     }
 
-    func testDebMustHaveArMagic() throws {
+    func testArMagicAloneIsNotRoutedToDPKG() throws {
         let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".deb")
         defer { try? FileManager.default.removeItem(at: file) }
         try Data("!<arch>\n".utf8).write(to: file)
+        XCTAssertThrowsError(try PluginInspector().inspect(file)) { error in
+            XCTAssertEqual(error as? PluginInstallError, .invalidDeb)
+        }
+    }
+
+    func testStructurallyCompleteDebIsRoutedToDPKG() throws {
+        func arMember(_ name: String, _ payload: Data) -> Data {
+            let nameField = String((name + "/").prefix(16)).padding(toLength: 16, withPad: " ", startingAt: 0)
+            let header = nameField + "0".padding(toLength: 12, withPad: " ", startingAt: 0)
+                + "0".padding(toLength: 6, withPad: " ", startingAt: 0)
+                + "0".padding(toLength: 6, withPad: " ", startingAt: 0)
+                + "100644".padding(toLength: 8, withPad: " ", startingAt: 0)
+                + String(payload.count).padding(toLength: 10, withPad: " ", startingAt: 0) + "`\n"
+            var member = Data(header.utf8)
+            member.append(payload)
+            if payload.count % 2 == 1 { member.append(0x0A) }
+            return member
+        }
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".deb")
+        defer { try? FileManager.default.removeItem(at: file) }
+        let gzip = Data([0x1F, 0x8B, 0x08] + Array(repeating: 0, count: 10))
+        var archive = Data("!<arch>\n".utf8)
+        archive.append(arMember("debian-binary", Data("2.0\n".utf8)))
+        archive.append(arMember("control.tar.gz", gzip))
+        archive.append(arMember("data.tar.gz", gzip))
+        try archive.write(to: file)
         let inspection = try PluginInspector().inspect(file)
         XCTAssertEqual(inspection.kind, .deb)
         XCTAssertEqual(inspection.route, .dpkg)

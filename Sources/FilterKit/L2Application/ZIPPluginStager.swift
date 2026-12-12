@@ -174,6 +174,8 @@ public struct ZIPPluginStager {
             .appendingPathComponent("FilterKit-ZIP-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: false)
         do {
+            try Data("FilterKit Authorized Workspace v1\\n".utf8)
+                .write(to: workspace.appendingPathComponent(".filterkit-workspace"), options: [.atomic])
             var extracted: [String: URL] = [:]
             for (dylib, plist) in pairs {
                 for entry in [dylib] + (plist.map { [$0] } ?? []) {

@@ -1,58 +1,55 @@
-# FilterKit 0.1.5 正式版（Build 35）
+# FilterKit 0.0.28
 
-## 版本基线
+本版本以 `FilterKit-0.0.17-CI-Fix4` 原始源码为唯一基线，重新实现插件扫描、DPKG 归属识别和卸载管理，不导入 0.18～0.21 的扫描/安装记录兼容逻辑。
 
-本版本基于实际 `FilterKit-0.1.1-正式版` 源码继续修改。0.1.1 的文件授权入口、ZIP/DEB 格式识别、RootHide 完整 DEB 转换、Tweakinject 扩展关联写入，以及 0.0.26 已验证的 Native persona 99 + `cp` 部署链均予以保留。
+## 本轮核心变化
 
-## 0.1.2 本轮改进
+- 插件发现采用 Choicy `CHPTweakList` 方式：扫描当前 ElleKit 活动目录，以 plist 为入口，按同名 dylib 配对；不递归扫描，也不要求元数据完整才显示插件。
+- DPKG 识别采用 Choicy `CHPPackageInfo` 方式：读取当前 Rootless/roothide 的 `dpkg/status` 和 `dpkg/info/*.list`，以实际 dylib 文件清单关联 Package Identifier。
+- Plugins 列表按 Package Identifier 合并 DPKG 软件包：同一个包只显示一行，详情页列出该包全部插件组件；Native/非 DPKG 插件仍独立显示。
+- 插件名称、版本、作者优先读取 plist；缺少时回退到 DPKG status 中的 Name、Version、Author。
+- 删除 `ManagedPluginRegistry`、旧 `DPKGPackageOwnershipResolver`、Native/DPKG 安装回执模型及信息完整性状态判断，不再用安装来源或历史注入记录决定归属。
+- DPKG 插件通过 `dpkg -r Package-Identifier` 按软件包卸载。
+- 非 DPKG 插件进入直接文件管理路径；卸载前必须确认，确认后仅删除当前活动 ElleKit 目录中该插件配对的 dylib 和 plist。删除前再次检查 DPKG 数据库；卸载前再次检查 DPKG 数据库；只有明确命中 DPKG 包才转交 DPKG，无法识别/归属有歧义的项目显示强制删除确认。
+- DPKG 插件卸载不受应用关联限制，始终通过 dpkg -r 按 Package Identifier 卸载整个包。非 DPKG 插件只有关联到已安装普通用户应用才允许扩展关联和强制卸载；仅关联系统应用、没有普通应用关联或关联信息无法读取时保持只读。
+- `Filter.Bundles` 和 `Filter.Executables` 都参与普通应用关联识别。
+- 插件列表优先显示独占关联应用图标；没有可用图标时显示默认插件图标。插件列表和详情继续隐藏文件大小、修改时间、注入信息完整性、文件归属诊断及内部文件名等非必要信息。
 
-- 安装流程调整为“本次选择先完成识别与检查，再执行安装”，降低批次安装过程中途才发现格式错误的概率。
-- Native 组件按 Dylib 内容及 Plist 配置进行批次去重；指纹命中后仍逐字节比较，不会仅凭哈希相同就跳过不同文件。
-- 相同 DEB 在同一批次只执行一次 DPKG 安装；指纹命中后同样逐字节确认。
-- 已在 FilterKit 私有临时目录中的 Dylib 直接作为 persona 99 `cp` 源文件，避免再制作一份完整 Dylib 副本。
-- 已在授权暂存目录中的 DEB 直接进入 DPKG 检查和安装，不再重复暂存；外部调用仍保留安全复制路径。
-- 大型 Dylib 的指纹和精确比较采用 256 KiB 分块读取，避免一次性加载整个文件。
+## 管理归属边界
 
-## 安装与管理边界
+本版本不再保存安装来源/安装回执来推断插件来源。DPKG 是由实时 `.list` 文件清单证明的；没有 DPKG 归属的插件进入 FilterKit 的直接文件操作路径。这里的“FilterKit 文件管理”表示操作路径，不宣称能够证明该文件最初由 FilterKit 安装。正因来源不能证明，直接删除始终要求用户二次确认。
 
-- ZIP：解析归档并提取 Dylib/Plist 组件；支持多个组件及同名配对。
-- 单独 Dylib：优先使用配套 Plist；缺少 Plist 时进入自动生成入口。
-- Dylib + Plist：校验 Filter 配置后成对部署。
-- 完整合法 DEB：交由 DPKG 管理；RootHide 转换仍按既有环境、架构和 payload 条件执行。
-- Native：继续使用 persona 99 + `cp`、同目录临时文件、权限设置、原子发布和完整性校验；普通 APP 进程不直接写 ElleKit 受保护目录。
-- 不增加常驻 RootDaemon 或 Helper。
+## 架构与构建
 
-## 尚未完成的能力
+保持既定六层逻辑架构、单一主工程、Rootless/roothide 双构建；不支持 Rootful，不增加 Helper 或常驻 RootDaemon。在线构建使用 macOS Runner、匹配的 Theos 发行版和 ldid 签名。
 
-- 无 Plist Dylib 当前仍按目标 Bundle ID 生成最小 ElleKit `Filter.Bundles` 配置。Mach-O 离线解析和 ObjC 元数据提取尚未完整接入，不能称为真正的智能适配，也不能保证每个插件因此生效。
-- 非完整/不规范 DEB 的 ar/data.tar 载荷提取及 Native/DPKG 自动分流尚未实现。
-- Native ZIP 批次已增加补偿式回滚，但不是文件系统级原子事务；若系统强制终止进程或回滚命令本身失败，仍需检查实际 ElleKit 目录。
-
-## 验证状态
-
-- Linux Swift Package：61 项测试通过（含本版新增批次回滚与扩展关联幂等测试）。
-- 尚未使用 Xcode/iOS SDK 编译 iOS App。
-- 尚未在越狱真机验收 Native 注入、persona 99 文件访问、DPKG 安装、RootHide 转换及第三方 Documents File Provider 行为。主机单元测试不能替代真机验收。
-
-## 工程构建
-
-工程保留 `Project.yml`、Swift Package、Theos/在线构建脚本及双越狱环境构建配置。iOS App 的正式构建仍需 macOS + Xcode/iOS SDK 环境。
-
-## 0.1.3 本轮改进（Build 33）
-
-- 新增 `NativeDeploymentExecutor`，统一 Native 部署、Plist 配置替换和文件卸载的 L6 执行入口。
-- 扩展关联修改统一通过 persona 99 发布 Tweakinject Plist，增加目标目录权限检查、发布前后内容比较和结果验证。
-- Native 部署先检查正式目标冲突，再创建临时文件，减少无效复制。
-- 同批次同名但内容/配置不同的 Dylib 明确报告冲突，避免错误覆盖。
-- 保留 0.0.26 persona 99 + cp 原子发布执行方式；不使用 0.0.28 Socket + cat 方案。
+## 0.0.26 更新
+- Applications 与 Plugins 共用进程内 LaunchServices 应用清单，应用扫描结果一次性发布。
+- DPKG 插件在保留 DPKG 软件包管理权的同时，可对已关联普通用户 APP 编辑扩展关联。
+- ZIP 支持多个 dylib/plist 组件批量 Native 部署；合法 DEB 始终走 DPKG。
+- Native 插件按唯一独占 APP 分组，组内插件仍独立管理。
+- DPKG 与 Native 统一进入同一个插件详情页面，所有组件在第一页平铺；每个组件独立显示关联并管理扩展关联。
+- 插件详情底部只有一个卸载按钮：DPKG 按 Package ID 整包卸载，Native 按当前列表条目批量卸载全部组件。
+- Native 缺少 plist 时自动生成 ElleKit Filter 与 FilterKit 管理元数据，提供稳定 Identifier、名称、来源文件和目标 APP 信息；不伪造未知版本或作者。
+- 删除 Applications 列表右上角“+”注入入口及列表页目标 APP 暂存逻辑；注入仅从明确打开的应用详情发起。
+- 应用详情增加应用版本、构建版本、可执行文件、团队标识、应用类型和安装路径等信息。
 
 
-## 0.1.5 本轮改进（Build 35）
+## 0.0.26 ZIP 与 RootHide DEB 修复
 
-- ZIP 内多个 Native 组件改为批次事务：先完成组件指纹、同名目标和 DPKG 归属预检，再开始部署；任一组件部署失败时，按逆序删除本批次此前新发布的组件。
-- 已经存在且内容完全一致的组件会被识别为既有状态，批次回滚不会删除它们。
-- 批次回滚复用已准备的 persona 99 执行上下文及 `rm` 命令路径，不为每个回滚组件重复进行身份预检。
-- 扩展关联增加幂等处理：重复添加不会重复写入；原始 Filter 已包含目标 Bundle ID 时，不再额外创建扩展关联记录。
-- 扩展关联写入前后校验 Plist；FilterKit 私有 OverrideRecord 提交失败时，同时恢复原始 Plist 和原有状态记录，并分别报告恢复失败。
-- 增加 Bundle ID 基础格式校验，避免空值或包含空白字符的错误关联写入。
-- 完整 DEB 仍由 DPKG 管理；RootHide 转换和 0.0.26 persona 99 + cp Native 部署路径保持不变。
+- ZIP 插件包支持常见目录层级、README/图片/说明文件等非插件内容、Deflate Data Descriptor；只提取 dylib 和 plist，不将无关文件当作插件。
+- ZIP 递归识别多个 dylib；优先按同目录同名 plist 配对，缺少 plist 时沿用目标 APP 自动生成规则；孤立 plist 忽略。
+- ZIP 解压保留相对目录作为临时识别路径，最终部署仍写入 ElleKit 活动目录；同名 dylib 冲突时明确拒绝，避免静默覆盖。
+- 完整合法 DEB 继续统一交给 DPKG。只有 RootHide 环境、Architecture 为 `iphoneos-arm64` 且 `dpkg-deb --contents` 证实存在 `/var/jb/` payload 时，才执行 Rootless → RootHide 转换。
+- RootHide 原生 `iphoneos-arm64e` DEB 不重复转换；`Architecture: all` 不转换；Rootless 环境的 Rootless DEB 原样交给 DPKG。
+- Native `.dylib`、`.plist`、多文件选择和 ZIP 完全不经过 RootHide DEB 转换器。
+- 手动选择 DEB 与未来插件源下载 DEB 共用 `DPKGInstaller`，因此复用同一完整包验证、转换判定和 DPKG 安装链路。
+- 转换前保留原始 DEB；转换产物经 `dpkg-deb` 再次验证 Package ID 与 RootHide 架构后才安装。
+
+### RootHide 转换兼容边界
+
+本版采用 Patcher Direct 转换路径：迁移 `/var/jb` payload、将其余根文件系统 payload 放入 `rootfs/`、转换 Mach-O 中 `/var/jb` 绝对依赖和 RPATH、重签名并重打包。尚未实现 Patcher 的 AutoPatches / DynamicPatches 兼容层；含硬编码路径或依赖专用动态补丁的插件，不能仅凭 DEB 转换成功就认定运行兼容。
+
+## FilterKit 0.0.29
+
+FK2-04 adds read-only Rootless payload layout classification and narrows RootHide conversion to complete `iphoneos-arm64` DEBs whose payload is exclusively rooted under `/var/jb`. See `Documentation/0.0.29-RootlessPayloadLayoutAnalyzer.md`.

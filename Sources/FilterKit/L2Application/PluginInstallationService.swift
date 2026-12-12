@@ -5,14 +5,19 @@ import Foundation
 public struct PluginInstallationService {
     private let inspector: PluginInspector
     private let paths: InjectionPathProvider
-    private let nativeExecutor: NativeDeploymentExecutor
+    private let deployer: FileDeployer
     private let dpkg: DPKGInstaller
+    private let inputStager: AuthorizedInputStager
+    private let router: UnifiedInstallRouter
 
     public init(inspector: PluginInspector = .init(), paths: InjectionPathProvider = .init(),
-                deployer: FileDeployer = .init(), dpkg: DPKGInstaller = .init()) {
-        self.inspector = inspector; self.paths = paths
-        self.nativeExecutor = NativeDeploymentExecutor(deployer: deployer)
+                deployer: FileDeployer = .init(), dpkg: DPKGInstaller = .init(),
+                inputStager: AuthorizedInputStager = .init(),
+                router: UnifiedInstallRouter = .init()) {
+        self.inspector = inspector; self.paths = paths; self.deployer = deployer
         self.dpkg = dpkg
+        self.inputStager = inputStager
+        self.router = router
     }
 
     public func install(_ url: URL, targetBundleIdentifier: String? = nil) throws -> PluginInstallResult {
@@ -23,290 +28,107 @@ public struct PluginInstallationService {
     }
 
     public func install(_ urls: [URL], targetBundleIdentifier: String? = nil) -> [PluginInstallResult] {
-        let stagedInputs: StagedAuthorizedInputs
-        do {
-            stagedInputs = try AuthorizedInputStager().stage(urls)
-        } catch {
-            return [PluginInstallResult(status: .failed,
-                pluginIdentifier: "所选文件", message: error.localizedDescription)]
-        }
-        defer { try? FileManager.default.removeItem(at: stagedInputs.workspaceURL) }
-
-        let selectedURLs = stagedInputs.urls
-        let selectedPaths = Set(selectedURLs.map { $0.standardizedFileURL.path })
-        var inspections: [PluginInspection] = []
-        var workspaces: [URL] = []
+        // Preserve picker order while eliminating exact repeated selections before
+        // staging, hashing, inspecting, or extracting the same source again.
+        var selectedURLPaths = Set<String>()
+        let uniqueURLs = urls.filter { selectedURLPaths.insert($0.standardizedFileURL.path).inserted }
+        let selectedPaths = Set(uniqueURLs.map { $0.standardizedFileURL.path })
+        var seenIdentities = Set<String>()
         var results: [PluginInstallResult] = []
-        defer { for workspace in workspaces { try? FileManager.default.removeItem(at: workspace) } }
 
-        // Complete format inspection for the whole selection before performing any
-        // privileged write. This prevents a late malformed ZIP member from being
-        // discovered only after earlier selected items have already been deployed.
-        for url in selectedURLs {
+        for url in uniqueURLs {
             if url.pathExtension.lowercased() == "plist" {
                 let pairedDylib = url.deletingPathExtension().appendingPathExtension("dylib").standardizedFileURL.path
                 if selectedPaths.contains(pairedDylib) { continue }
             }
+            var workspacesToRemove: [URL] = []
+            var workspaceLeases: [WorkspaceLease] = []
+            var stagedDebIntegrityReport: DebianPackageIntegrityReport?
             do {
-                let found = try inspector.inspectAll(url, targetBundleIdentifier: targetBundleIdentifier)
-                inspections.append(contentsOf: found)
-                workspaces.append(contentsOf: found.compactMap(\.workspaceURL))
+                let stagedInput = try inputStager.stage(url)
+                if let workspace = stagedInput.workspaceURL { workspacesToRemove.append(workspace) }
+                if let lease = stagedInput.lease { workspaceLeases.append(lease) }
+                let inspections: [PluginInspection]
+                if stagedInput.primaryURL.pathExtension.lowercased() == "deb" {
+                    // Inspect the authorized snapshot exactly once. Reuse this result
+                    // to choose the route instead of asking PluginInspector to parse
+                    // the same complete DEB a second time.
+                    let integrity = try DebianPackageIntegrityEngine().inspect(stagedInput.primaryURL)
+                    stagedDebIntegrityReport = integrity
+                    if integrity.classification == .incompletePluginDeb {
+                    let extracted = try dpkg.extractIncompletePluginDebComponents(from: stagedInput.primaryURL, integrityReport: integrity)
+                    workspacesToRemove.append(extracted.workspaceURL)
+                    let components = try extracted.components.map { item -> PluginInspectionComponent in
+                        let plistData: Data
+                        if let plistURL = item.plistURL,
+                           let data = try? Data(contentsOf: plistURL),
+                           let root = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
+                           let filter = root["Filter"] as? [String: Any], !filter.isEmpty {
+                            plistData = data
+                        } else {
+                            plistData = try NativeFallbackPlistFactory.make(
+                                bundleIdentifier: targetBundleIdentifier,
+                                dylibName: item.dylibURL.lastPathComponent)
+                        }
+                        return PluginInspectionComponent(
+                            pluginIdentifier: item.dylibURL.deletingPathExtension().lastPathComponent,
+                            dylibURL: item.dylibURL, plistURL: item.plistURL, generatedPlist: plistData)
+                    }
+                    guard let first = components.first else { throw PluginInstallError.unsupportedInput }
+                    inspections = [PluginInspection(sourceURL: stagedInput.primaryURL, kind: .deb,
+                        route: .nativeFiles, pluginIdentifier: first.pluginIdentifier,
+                        dylibURL: first.dylibURL, plistURL: first.plistURL,
+                        generatedPlist: first.generatedPlist, workspaceURL: extracted.workspaceURL,
+                        additionalComponents: Array(components.dropFirst()),
+                        confirmedIncompletePluginDeb: true)]
+                    } else if integrity.classification == .completeDeb {
+                        inspections = [PluginInspection(
+                            sourceURL: stagedInput.primaryURL, kind: .deb, route: .dpkg,
+                            pluginIdentifier: stagedInput.primaryURL.deletingPathExtension().lastPathComponent)]
+                    } else {
+                        throw PluginInstallError.invalidDeb
+                    }
+                } else {
+                    inspections = try inspector.inspectAll(stagedInput.primaryURL,
+                        targetBundleIdentifier: targetBundleIdentifier)
+                }
+                workspacesToRemove.append(contentsOf: inspections.compactMap(\.workspaceURL))
+                // Retain an advisory lease from post-inspection through deployment.
+                for workspace in inspections.compactMap(\.workspaceURL) {
+                    let standardized = workspace.standardizedFileURL
+                    guard !workspaceLeases.contains(where: { $0.workspaceURL == standardized }) else { continue }
+                    workspaceLeases.append(try WorkspaceLease.acquire(in: standardized))
+                }
+                for inspection in inspections {
+                    let identity = url.standardizedFileURL.path + "|" + inspection.pluginIdentifier
+                    guard seenIdentities.insert(identity).inserted else { continue }
+                    do {
+                        results.append(contentsOf: try install(inspection,
+                            targetBundleIdentifier: targetBundleIdentifier,
+                            integrityReport: stagedDebIntegrityReport))
+                    } catch {
+                        results.append(PluginInstallResult(status: .failed,
+                            pluginIdentifier: inspection.pluginIdentifier, message: error.localizedDescription))
+                    }
+                }
             } catch {
                 results.append(PluginInstallResult(status: .failed,
                     pluginIdentifier: url.deletingPathExtension().lastPathComponent,
                     message: error.localizedDescription))
             }
-        }
-
-        var seenNative: [String: [(URL, Data)]] = [:]
-        var seenNativeDestinations: [String: String] = [:]
-        var seenDeb: [String: [URL]] = [:]
-        // One persona-99 identity and ElleKit-directory preflight per user install
-        // task, not once per Dylib in a ZIP or multi-selection.
-        var nativePreparationAttempted = false
-        var nativePrepared: PreparedNativeDeployment?
-        var nativePreparationError: Error?
-        for inspection in inspections {
-            switch inspection.route {
-            case .nativeFiles:
-                guard let dylib = inspection.dylibURL, let plist = inspection.generatedPlist else {
-                    results.append(PluginInstallResult(status: .failed,
-                        pluginIdentifier: inspection.pluginIdentifier,
-                        message: PluginInstallError.unsupportedInput.localizedDescription))
-                    continue
+            for workspace in Set(workspacesToRemove.map(\.standardizedFileURL)) {
+                if let lease = workspaceLeases.first(where: { $0.workspaceURL == workspace }) {
+                    _ = lease.removeWorkspace()
+                } else {
+                    // Only remove a marked FilterKit workspace after obtaining an
+                    // exclusive lease; never bypass an active installer's lock.
+                    _ = WorkspaceLease.removeIfExpired(workspace, fileManager: .default,
+                        olderThan: 0, now: Date().addingTimeInterval(1))
                 }
-                let components = [PluginInspectionComponent(pluginIdentifier: inspection.pluginIdentifier,
-                    dylibURL: dylib, plistURL: inspection.plistURL, generatedPlist: plist)] + inspection.additionalComponents
-
-                // Preflight the complete ZIP component set before the first privileged
-                // write. Exact duplicates are skipped; any conflicting destination
-                // aborts this source archive without publishing a partial subset.
-                var candidates: [(component: PluginInspectionComponent, identity: String, destinationKey: String)] = []
-                var batchIdentities: [String: [(URL, Data)]] = [:]
-                var batchDestinations: [String: String] = [:]
-                var batchDuplicates: [PluginInspectionComponent] = []
-                var preflightFailure: String?
-                for component in components {
-                    do {
-                        let fingerprint = try Self.contentFingerprint(component.dylibURL)
-                        let configFingerprint = Self.dataFingerprint(component.generatedPlist)
-                        let identity = "\(fingerprint):\(configFingerprint)"
-                        var duplicateOfCommittedItem = false
-                        for (priorURL, priorPlist) in (seenNative[identity] ?? []) where priorPlist == component.generatedPlist {
-                            if try Self.filesEqual(priorURL, component.dylibURL) {
-                                duplicateOfCommittedItem = true
-                                break
-                            }
-                        }
-                        if duplicateOfCommittedItem {
-                            results.append(PluginInstallResult(status: .skippedDuplicate,
-                                pluginIdentifier: component.pluginIdentifier,
-                                message: "与本次安装任务中已成功处理的 Dylib + Plist 完全相同，已跳过重复部署。"))
-                            continue
-                        }
-                        var duplicateInsideBatch = false
-                        for (priorURL, priorPlist) in (batchIdentities[identity] ?? []) where priorPlist == component.generatedPlist {
-                            if try Self.filesEqual(priorURL, component.dylibURL) {
-                                duplicateInsideBatch = true
-                                break
-                            }
-                        }
-                        if duplicateInsideBatch {
-                            batchDuplicates.append(component)
-                            continue
-                        }
-
-                        let destinationKey = component.dylibURL.lastPathComponent.lowercased()
-                        if let old = seenNativeDestinations[destinationKey], old != identity
-                            || (batchDestinations[destinationKey] != nil && batchDestinations[destinationKey] != identity) {
-                            preflightFailure = "本批次存在同名 Dylib，但文件内容或 Plist 配置不同；为避免覆盖已有插件，整批停止。"
-                            break
-                        }
-                        batchDestinations[destinationKey] = identity
-                        batchIdentities[identity, default: []].append((component.dylibURL, component.generatedPlist))
-                        candidates.append((component, identity, destinationKey))
-                    } catch {
-                        preflightFailure = "组件预检失败（\(component.pluginIdentifier)）：\(error.localizedDescription)"
-                        break
-                    }
-                }
-
-                if let preflightFailure {
-                    for candidate in candidates {
-                        results.append(PluginInstallResult(status: .failed,
-                            pluginIdentifier: candidate.component.pluginIdentifier,
-                            message: "ZIP 批次未开始部署：\(preflightFailure)"))
-                    }
-                    for duplicate in batchDuplicates {
-                        results.append(PluginInstallResult(status: .failed,
-                            pluginIdentifier: duplicate.pluginIdentifier,
-                            message: "ZIP 批次未开始部署：\(preflightFailure)"))
-                    }
-                    if candidates.isEmpty && batchDuplicates.isEmpty {
-                        results.append(PluginInstallResult(status: .failed,
-                            pluginIdentifier: inspection.pluginIdentifier, message: preflightFailure))
-                    }
-                    continue
-                }
-                guard !candidates.isEmpty else {
-                    for duplicate in batchDuplicates {
-                        results.append(PluginInstallResult(status: .skippedDuplicate,
-                            pluginIdentifier: duplicate.pluginIdentifier,
-                            message: "与同一 ZIP 中已成功部署的相同组件重复，已跳过。"))
-                    }
-                    continue
-                }
-
-                if !nativePreparationAttempted {
-                    nativePreparationAttempted = true
-                    do {
-                        let directory = try paths.resolve()
-                        nativePrepared = try nativeExecutor.prepare(into: directory)
-                    } catch { nativePreparationError = error }
-                }
-                guard let prepared = nativePrepared else {
-                    let reason = nativePreparationError?.localizedDescription
-                        ?? PluginInstallError.injectionDirectoryUnavailable.localizedDescription
-                    for candidate in candidates {
-                        results.append(PluginInstallResult(status: .failed,
-                            pluginIdentifier: candidate.component.pluginIdentifier, message: reason))
-                    }
-                    for duplicate in batchDuplicates {
-                        results.append(PluginInstallResult(status: .failed,
-                            pluginIdentifier: duplicate.pluginIdentifier,
-                            message: "Native 批次未能启动，重复组件也未部署：\(reason)"))
-                    }
-                    continue
-                }
-
-                do {
-                    // DPKG ownership is checked for every target before the first
-                    // component is published, so a package-owned collision cannot
-                    // leave earlier ZIP members installed.
-                    let dpkgIndex = DPKGPackageDatabaseIndex()
-                    for candidate in candidates {
-                        let target = URL(fileURLWithPath: prepared.directory.path)
-                            .appendingPathComponent(candidate.component.dylibURL.lastPathComponent)
-                        if let package = dpkgIndex.packageOwning(dylibURL: target, directory: prepared.directory) {
-                            throw PluginInstallError.destinationAlreadyExists(
-                                "\(target.path)（由 DPKG 包 \(package.identifier) 管理）")
-                        }
-                    }
-
-                    let receipts = try NativeBatchTransaction.execute(
-                        candidates,
-                        deploy: { candidate in
-                            try nativeExecutor.deploy(dylib: candidate.component.dylibURL,
-                                plistData: candidate.component.generatedPlist, using: prepared)
-                        },
-                        isNew: { !$0.wasAlreadyPresent },
-                        rollback: { receipt in
-                            try nativeExecutor.rollback(installedPaths: receipt.installedPaths, using: prepared)
-                        })
-
-                    for duplicate in batchDuplicates {
-                        results.append(PluginInstallResult(status: .skippedDuplicate,
-                            pluginIdentifier: duplicate.pluginIdentifier,
-                            message: "与同一 ZIP 中已成功部署的相同组件重复，已跳过。"))
-                    }
-                    for (candidate, receipt) in zip(candidates, receipts) {
-                        let result = PluginInstallResult(
-                            status: receipt.wasAlreadyPresent ? .skippedDuplicate : .deployed,
-                            pluginIdentifier: candidate.component.pluginIdentifier,
-                            installedPaths: receipt.installedPaths,
-                            message: receipt.wasAlreadyPresent
-                                ? "目标目录中已存在完全一致的组件，已跳过重复部署。"
-                                : "Native 组件部署完成并通过文件验证。")
-                        results.append(result)
-                        seenNativeDestinations[candidate.destinationKey] = candidate.identity
-                        seenNative[candidate.identity, default: []].append(
-                            (candidate.component.dylibURL, candidate.component.generatedPlist))
-                    }
-                } catch {
-                    for candidate in candidates {
-                        results.append(PluginInstallResult(status: .failed,
-                            pluginIdentifier: candidate.component.pluginIdentifier,
-                            message: "ZIP/Native 批次失败：\(error.localizedDescription)"))
-                    }
-                    for duplicate in batchDuplicates {
-                        results.append(PluginInstallResult(status: .failed,
-                            pluginIdentifier: duplicate.pluginIdentifier,
-                            message: "ZIP/Native 批次失败，重复组件未部署：\(error.localizedDescription)"))
-                    }
-                }
-
-            case .dpkg:
-                do {
-                    let fingerprint = try Self.contentFingerprint(inspection.sourceURL)
-                    let prior = seenDeb[fingerprint] ?? []
-                    var isDuplicate = false
-                    for priorURL in prior where try Self.filesEqual(priorURL, inspection.sourceURL) {
-                        isDuplicate = true
-                        break
-                    }
-                    guard !isDuplicate else {
-                        results.append(PluginInstallResult(status: .skippedDuplicate,
-                            pluginIdentifier: inspection.pluginIdentifier,
-                            message: "与本次选择中已处理的 DEB 内容完全相同，已跳过重复安装。"))
-                        continue
-                    }
-                    seenDeb[fingerprint, default: []].append(inspection.sourceURL)
-                    let receipt = try dpkg.install(inspection.sourceURL)
-                    results.append(PluginInstallResult(status: .installedByDPKG,
-                        pluginIdentifier: receipt.package.identifier,
-                        installedPaths: receipt.installedPaths,
-                        message: receipt.message,
-                        dpkgPackage: receipt.package))
-                } catch {
-                    results.append(PluginInstallResult(status: .failed,
-                        pluginIdentifier: inspection.pluginIdentifier, message: error.localizedDescription))
-                }
-
-            case nil:
-                results.append(PluginInstallResult(status: .failed,
-                    pluginIdentifier: inspection.pluginIdentifier,
-                    message: PluginInstallError.unsupportedInput.localizedDescription))
             }
+            withExtendedLifetime(workspaceLeases) {}
         }
         return results
-    }
-
-    /// Streaming non-cryptographic fingerprint used only to suppress repeated work
-    /// inside one selection batch. It is never used for trust, package ownership,
-    /// overwrite authorization, or persisted plugin identity.
-    private static func contentFingerprint(_ url: URL) throws -> String {
-        let handle = try FileHandle(forReadingFrom: url)
-        defer { try? handle.close() }
-        var hash: UInt64 = 14695981039346656037
-        var count: UInt64 = 0
-        while let chunk = try handle.read(upToCount: 256 * 1024), !chunk.isEmpty {
-            count += UInt64(chunk.count)
-            for byte in chunk {
-                hash ^= UInt64(byte)
-                hash &*= 1099511628211
-            }
-        }
-        return String(format: "%016llx:%llu", hash, count)
-    }
-
-    private static func dataFingerprint(_ data: Data) -> String {
-        var hash: UInt64 = 14695981039346656037
-        for byte in data { hash ^= UInt64(byte); hash &*= 1099511628211 }
-        return String(format: "%016llx:%llu", hash, data.count)
-    }
-
-    /// Confirms a fingerprint match byte-for-byte, so the non-cryptographic batch
-    /// hash can never cause a different plugin/package to be silently suppressed.
-    private static func filesEqual(_ lhs: URL, _ rhs: URL) throws -> Bool {
-        let left = try FileHandle(forReadingFrom: lhs)
-        let right = try FileHandle(forReadingFrom: rhs)
-        defer { try? left.close(); try? right.close() }
-        while true {
-            let a = try left.read(upToCount: 256 * 1024) ?? Data()
-            let b = try right.read(upToCount: 256 * 1024) ?? Data()
-            if a != b { return false }
-            if a.isEmpty { return true }
-        }
     }
 
     /// Plugin-source DEBs use the same DPKG execution path as manually selected DEBs.
@@ -314,25 +136,142 @@ public struct PluginInstallationService {
         try install(debURL, targetBundleIdentifier: nil)
     }
 
-    private func installNative(dylib: URL, plistData: Data, identifier: String,
-                               prepared: PreparedNativeDeployment) throws -> PluginInstallResult {
-        let directory = prepared.directory
-        let dylibPath = URL(fileURLWithPath: directory.path).appendingPathComponent(dylib.lastPathComponent).standardizedFileURL.path
-        let dpkgIndex = DPKGPackageDatabaseIndex()
-        if let package = dpkgIndex.packageOwning(
-            dylibURL: URL(fileURLWithPath: dylibPath), directory: directory) {
-            throw PluginInstallError.destinationAlreadyExists("\(dylibPath)（由 DPKG 包 \(package.identifier) 管理）")
+    private func install(_ inspection: PluginInspection, targetBundleIdentifier: String? = nil,
+                         integrityReport: DebianPackageIntegrityReport? = nil) throws -> [PluginInstallResult] {
+        switch try router.route(for: inspection) {
+        case .native:
+            guard let dylib = inspection.dylibURL, let plist = inspection.generatedPlist else {
+                throw PluginInstallError.unsupportedInput
+            }
+            let components = [PluginInspectionComponent(pluginIdentifier: inspection.pluginIdentifier,
+                dylibURL: dylib, plistURL: inspection.plistURL, generatedPlist: plist)] + inspection.additionalComponents
+            return try installNativeBatch(components, successMessage:
+                "FilterKit Native 文件部署完成并通过整批事务验证；重新启动目标应用后由 ElleKit 尝试加载。")
+
+        case .dpkg:
+            do {
+                let receipt = try dpkg.installAuthorizedStage(inspection.sourceURL, integrityReport: integrityReport)
+                return [PluginInstallResult(status: .installedByDPKG,
+                    pluginIdentifier: receipt.package.identifier,
+                    installedPaths: receipt.installedPaths,
+                    message: receipt.message,
+                    dpkgPackage: receipt.package)]
+            } catch let fallback as RootHideConversionFallbackError {
+                let stage: UnifiedInstallRouter.FailureStage =
+                    fallback.stage == .rootHideConversion ? .rootHideConversion : .convertedArtifactValidation
+                guard router.recovery(for: stage) == .nativeFallback else { throw fallback }
+                return try installNativeFallback(from: fallback.sourceDebURL,
+                    reason: fallback.reason, targetBundleIdentifier: targetBundleIdentifier)
+            }
+
         }
-        let receipt = try nativeExecutor.deploy(dylib: dylib, plistData: plistData, using: prepared)
-        guard receipt.installedPaths.count >= 2 else { throw PluginInstallError.fileVerificationFailed(directory.path) }
-        if receipt.wasAlreadyPresent {
-            return PluginInstallResult(status: .skippedDuplicate, pluginIdentifier: identifier,
-                installedPaths: receipt.installedPaths,
-                message: "ElleKit 目标目录中已存在内容完全一致的 Dylib + Plist，已识别为已安装并跳过重复部署。")
+    }
+
+    /// One-way fallback transaction. It consumes the already-authorized DEB
+    /// snapshot, extracts once, and deploys extracted files directly without
+    /// invoking PluginInspector, the router, conversion, or DPKG again.
+    private func installNativeFallback(from debURL: URL, reason: String,
+                                       targetBundleIdentifier: String?) throws -> [PluginInstallResult] {
+        let extracted = try dpkg.extractNativeFallbackComponents(from: debURL)
+        defer { try? FileManager.default.removeItem(at: extracted.workspaceURL) }
+        let directory = try paths.resolve()
+        let index = DPKGPackageDatabaseIndex()
+        var prepared: [(URL, String, Data)] = []
+        for dylib in extracted.dylibs {
+            let destination = URL(fileURLWithPath: directory.path).appendingPathComponent(dylib.lastPathComponent)
+            let plistDestination = URL(fileURLWithPath: directory.path)
+                .appendingPathComponent(dylib.deletingPathExtension().lastPathComponent + ".plist")
+            for candidate in [destination, plistDestination] {
+                switch index.ownership(of: candidate, directory: directory) {
+                case .owned(let package):
+                    throw PluginInstallError.destinationAlreadyExists(
+                        "\(candidate.path)（由 DPKG 包 \(package.identifier) 管理）")
+                case .unknown:
+                    throw PluginInstallError.commandFailed(
+                        "无法确认 DPKG 文件所有权，出于安全考虑停止 Native 降级：\(candidate.path)")
+                case .notOwned:
+                    break
+                }
+            }
+            let plistURL = dylib.deletingPathExtension().appendingPathExtension("plist")
+                .standardizedFileURL
+            let plistData: Data
+            if FileManager.default.fileExists(atPath: plistURL.path),
+               let data = try? Data(contentsOf: plistURL),
+               let root = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
+               let filter = root["Filter"] as? [String: Any], !filter.isEmpty {
+                plistData = data
+            } else {
+                plistData = try NativeFallbackPlistFactory.make(
+                    bundleIdentifier: targetBundleIdentifier, dylibName: dylib.lastPathComponent)
+            }
+            prepared.append((dylib, dylib.deletingPathExtension().lastPathComponent, plistData))
         }
-        return PluginInstallResult(status: .deployed, pluginIdentifier: identifier,
-            installedPaths: receipt.installedPaths,
-            message: "FilterKit Native 文件部署完成并通过文件验证；重新启动目标应用后由 ElleKit 尝试加载。")
+
+        let components = prepared.map { dylib, identifier, plistData in
+            PluginInspectionComponent(pluginIdentifier: identifier, dylibURL: dylib,
+                plistURL: dylib.deletingPathExtension().appendingPathExtension("plist"),
+                generatedPlist: plistData)
+        }
+        return try installNativeBatch(components, successMessage:
+            "RootHide 转换失败后已执行 Native 降级；\\(reason)；整批文件部署事务通过验证。")
+    }
+
+    private func installNativeBatch(_ components: [PluginInspectionComponent],
+                                    successMessage: String) throws -> [PluginInstallResult] {
+        guard !components.isEmpty else { throw PluginInstallError.unsupportedInput }
+        let directory = try paths.resolve()
+        let index = DPKGPackageDatabaseIndex()
+        var destinationKeys = Set<String>()
+
+        for component in components {
+            let dylibDestination = URL(fileURLWithPath: directory.path)
+                .appendingPathComponent(component.dylibURL.lastPathComponent).standardizedFileURL
+            let plistDestination = URL(fileURLWithPath: directory.path)
+                .appendingPathComponent(component.dylibURL.deletingPathExtension().lastPathComponent + ".plist")
+                .standardizedFileURL
+            for destination in [dylibDestination, plistDestination] {
+                guard destinationKeys.insert(destination.path.lowercased()).inserted else {
+                    throw PluginInstallError.destinationAlreadyExists("批次内目标文件名冲突：\(destination.path)")
+                }
+                switch index.ownership(of: destination, directory: directory) {
+                case .owned(let package):
+                    throw PluginInstallError.destinationAlreadyExists(
+                        "\(destination.path)（由 DPKG 包 \(package.identifier) 管理）")
+                case .unknown:
+                    throw PluginInstallError.commandFailed(
+                        "无法确认 DPKG 文件所有权，停止 Native 部署：\(destination.path)")
+                case .notOwned:
+                    break
+                }
+            }
+        }
+
+        try deployer.preflight(dylibURLs: components.map(\.dylibURL), into: directory)
+
+        var deployed: [[String]] = []
+        do {
+            for component in components {
+                let paths = try deployer.deploy(dylib: component.dylibURL,
+                    plistData: component.generatedPlist, into: directory)
+                guard paths.count == 2 else { throw PluginInstallError.fileVerificationFailed(component.pluginIdentifier) }
+                deployed.append(paths)
+            }
+        } catch {
+            var rollbackErrors: [String] = []
+            for paths in deployed.reversed() {
+                do { try deployer.remove(installedPaths: paths, from: directory) }
+                catch { rollbackErrors.append(error.localizedDescription) }
+            }
+            if rollbackErrors.isEmpty { throw error }
+            throw PluginInstallError.commandFailed(
+                "Native 批量部署失败：\(error.localizedDescription)；回滚错误：\(rollbackErrors.joined(separator: "；"))")
+        }
+
+        return zip(components, deployed).map { component, installedPaths in
+            PluginInstallResult(status: .deployed, pluginIdentifier: component.pluginIdentifier,
+                installedPaths: installedPaths, message: successMessage)
+        }
     }
 
 }

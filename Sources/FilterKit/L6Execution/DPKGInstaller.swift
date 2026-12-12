@@ -10,14 +10,14 @@ public struct DPKGInstallReceipt: Sendable, Equatable {
 public struct DPKGInstaller {
     private let executor: RootCommandExecutor
     private let commands: SystemCommandProvider
-    private let rootHideConverter: RootHideDebConverter
+    private let conversionEngine: RootHideConversionEngine
     private let paths: JailbreakPathProvider
 
     public init(executor: RootCommandExecutor = .init(), commands: SystemCommandProvider = .init(),
                 rootHideConverter: RootHideDebConverter = .init(), paths: JailbreakPathProvider = .init()) {
         self.executor = executor
         self.commands = commands
-        self.rootHideConverter = rootHideConverter
+        self.conversionEngine = RootHideConversionEngine(converter: rootHideConverter)
         self.paths = paths
     }
 
@@ -25,10 +25,38 @@ public struct DPKGInstaller {
     /// Architecture and payload have been read successfully may the RootHide
     /// converter be considered. Native files and ZIPs never enter this method.
     public func install(_ deb: URL) throws -> DPKGInstallReceipt {
+        try install(deb, reuseAuthorizedStage: false, integrityReport: nil)
+    }
+
+    /// Uses the immutable, app-owned snapshot created by AuthorizedInputStager.
+    /// This avoids copying a selected DEB a second time before privileged DPKG execution.
+    func installAuthorizedStage(_ deb: URL,
+                                integrityReport: DebianPackageIntegrityReport? = nil) throws -> DPKGInstallReceipt {
+        try install(deb, reuseAuthorizedStage: true, integrityReport: integrityReport)
+    }
+
+    private func install(_ deb: URL, reuseAuthorizedStage: Bool,
+                         integrityReport: DebianPackageIntegrityReport?) throws -> DPKGInstallReceipt {
         _ = try executor.verifyRootIdentity(using: commands.candidates(named: "id"))
-        let stagedDeb = try Self.stageDebForPrivilegedProcess(deb)
-        defer { try? FileManager.default.removeItem(at: stagedDeb) }
-        try Self.validateArArchive(stagedDeb)
+        let stagedDeb: URL
+        if reuseAuthorizedStage {
+            let values = try deb.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+            guard values.isRegularFile == true, values.isSymbolicLink != true else {
+                throw PluginInstallError.invalidDeb
+            }
+            stagedDeb = deb
+        } else {
+            stagedDeb = try Self.stageDebForPrivilegedProcess(deb)
+        }
+        defer {
+            if !reuseAuthorizedStage { try? FileManager.default.removeItem(at: stagedDeb) }
+        }
+        let integrity = try integrityReport ?? DebianPackageIntegrityEngine().inspect(stagedDeb)
+        guard integrity.classification == .completeDeb else {
+            // Incomplete plugin DEBs are not silently converted to Native here.
+            // That routing decision belongs to the unified installation router.
+            throw PluginInstallError.invalidDeb
+        }
 
         let dpkgDebCandidates = commands.candidates(named: "dpkg-deb")
         let dpkgCandidates = commands.candidates(named: "dpkg")
@@ -42,21 +70,28 @@ public struct DPKGInstaller {
         let originalMetadata = try Self.readCompleteDebMetadata(stagedDeb, dpkgDebCandidates: dpkgDebCandidates,
                                                                   executor: executor)
         let environment = paths.resolve("/usr/bin/dpkg")?.environment ?? .unknown
-        let convertedDeb = try rootHideConverter.convertIfNeeded(stagedDeb, environment: environment,
+        let convertedDeb = try conversionEngine.convertIfNeeded(stagedDeb, environment: environment,
             architecture: originalMetadata.architecture, payloadListing: originalMetadata.payloadListing)
         defer { if let convertedDeb { try? FileManager.default.removeItem(at: convertedDeb) } }
 
         let installDeb = convertedDeb ?? stagedDeb
         let finalMetadata: CompleteDebMetadata
         if convertedDeb != nil {
-            finalMetadata = try Self.readCompleteDebMetadata(installDeb, dpkgDebCandidates: dpkgDebCandidates,
-                                                              executor: executor)
+            do {
+                finalMetadata = try Self.readCompleteDebMetadata(installDeb,
+                    dpkgDebCandidates: dpkgDebCandidates, executor: executor)
+            } catch {
+                throw RootHideConversionFallbackError(sourceDebURL: stagedDeb,
+                    reason: "转换产物元数据验证失败：\\(error.localizedDescription)")
+            }
             guard finalMetadata.packageID == originalMetadata.packageID,
                   finalMetadata.architecture == "iphoneos-arm64e",
                   !Self.parsePayloadPaths(finalMetadata.payloadListing).contains(where: {
                       $0 == "/var/jb" || $0.hasPrefix("/var/jb/")
                   }) else {
-                throw PluginInstallError.commandFailed("RootHide 转换产物校验失败：Package ID 或 Architecture 不符合预期")
+                throw RootHideConversionFallbackError(sourceDebURL: stagedDeb,
+                    reason: "转换产物校验失败：Package ID、Architecture 或 Payload 路径不符合预期",
+                    stage: .convertedArtifactValidation)
             }
         } else {
             finalMetadata = originalMetadata
@@ -74,6 +109,101 @@ public struct DPKGInstaller {
             installedPaths: Self.parsePayloadPaths(finalMetadata.payloadListing),
             message: "DPKG 已完成安装\(conversionMessage)：\(finalMetadata.packageID)\(finalMetadata.version.map { " (\($0))" } ?? "")"
         )
+    }
+
+    /// Extracts only top-level ar members explicitly identified as plugin files in
+    /// an IncompletePluginDeb. This path never invokes dpkg-deb or DPKG.
+    public func extractIncompletePluginDebComponents(from deb: URL,
+        integrityReport: DebianPackageIntegrityReport? = nil) throws -> (workspaceURL: URL, components: [(dylibURL: URL, plistURL: URL?)]) {
+        let report = try integrityReport ?? DebianPackageIntegrityEngine().inspect(deb)
+        guard report.classification == .incompletePluginDeb else {
+            throw PluginInstallError.invalidDeb
+        }
+        let data = try Data(contentsOf: deb, options: [.mappedIfSafe])
+        let workspace = FileManager.default.temporaryDirectory
+            .appendingPathComponent("FilterKit-IncompleteDEB-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: false)
+        do {
+            var extracted: [String: URL] = [:]
+            for member in report.members {
+                let ext = URL(fileURLWithPath: member.name).pathExtension.lowercased()
+                guard ext == "dylib" || ext == "plist" else { continue }
+                let basename = URL(fileURLWithPath: member.name).lastPathComponent
+                guard basename == member.name, !basename.isEmpty,
+                      extracted[basename.lowercased()] == nil,
+                      member.dataOffset <= UInt64(data.count),
+                      member.size <= UInt64(data.count),
+                      member.dataOffset + member.size <= UInt64(data.count),
+                      member.size > 0, member.size <= 128 * 1024 * 1024 else {
+                    throw PluginInstallError.unsupportedInput
+                }
+                let start = Int(member.dataOffset)
+                let payload = Data(data[start..<(start + Int(member.size))])
+                let destination = workspace.appendingPathComponent(basename)
+                try payload.write(to: destination, options: .atomic)
+                extracted[basename.lowercased()] = destination
+            }
+            let dylibs = extracted.values.filter { $0.pathExtension.lowercased() == "dylib" }
+                .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+            guard !dylibs.isEmpty else { throw PluginInstallError.unsupportedInput }
+            let components = try dylibs.map { dylib -> (dylibURL: URL, plistURL: URL?) in
+                let handle = try FileHandle(forReadingFrom: dylib)
+                let magic = Array(try handle.read(upToCount: 4) ?? Data())
+                try? handle.close()
+                let validMagics: [[UInt8]] = [
+                    [0xFE,0xED,0xFA,0xCE], [0xCE,0xFA,0xED,0xFE],
+                    [0xFE,0xED,0xFA,0xCF], [0xCF,0xFA,0xED,0xFE],
+                    [0xCA,0xFE,0xBA,0xBE], [0xBE,0xBA,0xFE,0xCA],
+                    [0xCA,0xFE,0xBA,0xBF], [0xBF,0xBA,0xFE,0xCA]
+                ]
+                guard validMagics.contains(magic) else { throw PluginInstallError.invalidMachO }
+                let plistName = dylib.deletingPathExtension().lastPathComponent + ".plist"
+                return (dylib, extracted[plistName.lowercased()])
+            }
+            return (workspace, components)
+        } catch {
+            try? FileManager.default.removeItem(at: workspace)
+            throw error
+        }
+    }
+
+    /// Extracts plugin candidates after an eligible conversion-stage failure.
+    /// It does not re-inspect, re-route, convert, or install the DEB.
+    public func extractNativeFallbackComponents(from deb: URL) throws -> (workspaceURL: URL, dylibs: [URL]) {
+        let candidates = commands.candidates(named: "dpkg-deb")
+        guard !candidates.isEmpty else { throw PluginInstallError.commandFailed("当前环境未找到 dpkg-deb") }
+        let workspace = FileManager.default.temporaryDirectory
+            .appendingPathComponent("FilterKit-NativeFallback-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: false)
+        do {
+            let result = try executor.runCaptureFirstAvailable(candidates,
+                arguments: ["-x", deb.path, workspace.path])
+            guard result.0 == 0 else {
+                throw PluginInstallError.commandFailed("提取 DEB 插件组件失败（exit \(result.0)）：\(result.1.trimmingCharacters(in: .whitespacesAndNewlines))")
+            }
+            let validMagics: [[UInt8]] = [[0xFE,0xED,0xFA,0xCE], [0xCE,0xFA,0xED,0xFE],
+                [0xFE,0xED,0xFA,0xCF], [0xCF,0xFA,0xED,0xFE],
+                [0xCA,0xFE,0xBA,0xBE], [0xBE,0xBA,0xFE,0xCA],
+                [0xCA,0xFE,0xBA,0xBF], [0xBF,0xBA,0xFE,0xCA]]
+            var dylibs: [URL] = []
+            if let enumerator = FileManager.default.enumerator(at: workspace,
+                includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey],
+                options: [.skipsHiddenFiles]) {
+                for case let file as URL in enumerator where file.pathExtension.lowercased() == "dylib" {
+                    let values = try file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+                    guard values.isRegularFile == true, values.isSymbolicLink != true else { continue }
+                    let handle = try FileHandle(forReadingFrom: file)
+                    let magic = Array(try handle.read(upToCount: 4) ?? Data())
+                    try? handle.close()
+                    if validMagics.contains(magic) { dylibs.append(file) }
+                }
+            }
+            guard !dylibs.isEmpty else { throw PluginInstallError.unsupportedInput }
+            return (workspace, dylibs.sorted { $0.path < $1.path })
+        } catch {
+            try? FileManager.default.removeItem(at: workspace)
+            throw error
+        }
     }
 
     private struct CompleteDebMetadata {
@@ -105,12 +235,7 @@ public struct DPKGInstaller {
                                     architecture: architecture, payloadListing: payload.1)
     }
 
-    static func validateArArchive(_ deb: URL) throws {
-        let handle = try FileHandle(forReadingFrom: deb)
-        defer { try? handle.close() }
-        let magic = try handle.read(upToCount: 8) ?? Data()
-        guard magic == Data("!<arch>\n".utf8) else { throw PluginInstallError.invalidDeb }
-    }
+
 
     /// Removes a complete Debian package. DPKG package identity, not an individual
     /// dylib, is the atomic removal unit.
@@ -133,16 +258,8 @@ public struct DPKGInstaller {
     static func stageDebForPrivilegedProcess(_ deb: URL,
                                              temporaryDirectory: URL = FileManager.default.temporaryDirectory) throws -> URL {
         let fileManager = FileManager.default
-        let values = try deb.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
-        guard values.isRegularFile == true, values.isSymbolicLink != true else {
-            throw PluginInstallError.invalidDeb
-        }
-        let root = temporaryDirectory.standardizedFileURL.path
-        let candidate = deb.standardizedFileURL.path
-        let prefix = root.hasSuffix("/") ? root : root + "/"
-        // AuthorizedInputStager has already copied picker/provider input into this
-        // private workspace. Reuse it; external callers still receive a safe copy.
-        if candidate.hasPrefix(prefix) { return deb }
+        let values = try deb.resourceValues(forKeys: [.isRegularFileKey])
+        guard values.isRegularFile == true else { throw PluginInstallError.invalidDeb }
         let destination = temporaryDirectory.appendingPathComponent("filterkit-\(UUID().uuidString)-\(deb.lastPathComponent)")
         try fileManager.copyItem(at: deb, to: destination)
         return destination

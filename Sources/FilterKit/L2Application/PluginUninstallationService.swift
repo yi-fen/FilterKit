@@ -4,14 +4,14 @@ import Foundation
 /// a non-DPKG plugin is removed as its discovered dylib/plist pair after UI confirmation.
 public struct PluginUninstallationService {
     private let paths: InjectionPathProvider
-    private let nativeExecutor: NativeDeploymentExecutor
+    private let deployer: FileDeployer
     private let dpkg: DPKGInstaller
     private let dpkgIndex: DPKGPackageDatabaseIndex
 
     public init(paths: InjectionPathProvider = .init(), deployer: FileDeployer = .init(),
                 dpkg: DPKGInstaller = .init(), dpkgIndex: DPKGPackageDatabaseIndex = .init()) {
         self.paths = paths
-        self.nativeExecutor = NativeDeploymentExecutor(deployer: deployer)
+        self.deployer = deployer
         self.dpkg = dpkg
         self.dpkgIndex = dpkgIndex
     }
@@ -57,7 +57,7 @@ public struct PluginUninstallationService {
         }
         let pathsToRemove = [plugin.dylibURL.standardizedFileURL.path,
                              plugin.plistURL.standardizedFileURL.path]
-        try nativeExecutor.remove(installedPaths: pathsToRemove, from: directory)
+        try deployer.remove(installedPaths: pathsToRemove, from: directory)
         NotificationCenter.default.post(name: .filterKitPluginInventoryDidChange, object: nil)
     }
 
@@ -80,7 +80,7 @@ public struct PluginUninstallationService {
             pathsToRemove.append(component.plistURL.standardizedFileURL.path)
         }
         guard !pathsToRemove.isEmpty else { throw PluginInstallError.unsupportedInput }
-        try nativeExecutor.remove(installedPaths: pathsToRemove, from: directory)
+        try deployer.remove(installedPaths: pathsToRemove, from: directory)
         NotificationCenter.default.post(name: .filterKitPluginInventoryDidChange, object: nil)
     }
 
