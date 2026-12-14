@@ -4,10 +4,10 @@ import PackageDescription
 let package = Package(
     name: "FilterKit",
     platforms: [.iOS(.v15), .macOS(.v13)],
-    products: [.library(name: "FilterKitCore", targets: ["FilterKitCore", "FKZipSupport"])],
+    products: [.library(name: "FilterKitCore", targets: ["FilterKitCore"])],
     targets: [
-        .target(name: "FilterKitCore", dependencies: ["FKZipSupport"], path: "Sources/FilterKit", exclude: ["L4Data/README.md"], resources: [.process("Resources")]),
-        .target(name: "FKZipSupport", publicHeadersPath: "include", linkerSettings: [.linkedLibrary("z")]),
-        .testTarget(name: "FilterKitTests", dependencies: ["FilterKitCore"], resources: [.copy("Fixtures")])
+        .target(name: "FilterKitRuntimeBridge", path: "Sources/FilterKitRuntimeBridge", publicHeadersPath: "include", linkerSettings: [.linkedLibrary("dl", .when(platforms: [.linux]))]),
+        .target(name: "FilterKitCore", dependencies: ["FilterKitRuntimeBridge"], path: "Sources/FilterKitCore"),
+        .testTarget(name: "FilterKitCoreTests", dependencies: ["FilterKitCore"])
     ]
 )

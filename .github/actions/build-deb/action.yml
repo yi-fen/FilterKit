@@ -1,32 +1,31 @@
-name: Build FilterKit DEB for one jailbreak target
-description: Build, ldid-sign, package, validate, and upload one FilterKit jailbreak variant.
+name: Build FilterKit DEB
+description: Build the current iOS app and package it for one jailbreak environment.
 inputs:
   jailbreak-target:
     description: rootless or roothide
     required: true
   theos-repository:
-    description: Matching Theos git repository
+    description: Matching Theos repository
     required: true
   theos-package-scheme:
     description: Matching Theos package scheme
     required: true
   configuration:
-    description: Xcode build configuration
+    description: Xcode configuration
     required: true
     default: Release
 runs:
   using: composite
   steps:
-    - name: Verify current macOS and Xcode toolchain
+    - name: Verify Apple build toolchain
       shell: bash
       run: |
         set -euo pipefail
         sw_vers
-        xcode-select -p
         xcodebuild -version
         xcrun --sdk iphoneos --show-sdk-path
 
-    - name: Install build and packaging tools
+    - name: Install packaging tools
       shell: bash
       run: |
         set -euo pipefail
@@ -34,10 +33,8 @@ runs:
         brew install xcodegen dpkg ldid make fakeroot
         xcodegen --version
         dpkg-deb --version
-        gmake --version | head -n 1
-        ldid -h >/dev/null 2>&1 || true
 
-    - name: Install matching Theos distribution
+    - name: Install target-matched Theos
       shell: bash
       env:
         THEOS_REPOSITORY: ${{ inputs.theos-repository }}
@@ -47,7 +44,7 @@ runs:
         set -euo pipefail
         case "$JAILBREAK_TARGET:$THEOS_PACKAGE_SCHEME" in
           rootless:rootless|roothide:roothide) ;;
-          *) echo "Mismatched jailbreak target and Theos scheme" >&2; exit 2 ;;
+          *) echo "Target and Theos scheme mismatch" >&2; exit 2 ;;
         esac
         THEOS="$RUNNER_TEMP/theos-$JAILBREAK_TARGET"
         git clone --recursive "$THEOS_REPOSITORY" "$THEOS"
@@ -57,16 +54,15 @@ runs:
           echo "THEOS_REPOSITORY=$THEOS_REPOSITORY"
           echo "THEOS_PACKAGE_SCHEME=$THEOS_PACKAGE_SCHEME"
         } >> "$GITHUB_ENV"
-        echo "Using $THEOS_REPOSITORY ($THEOS_PACKAGE_SCHEME)"
 
     - name: Generate Xcode project
       shell: bash
       run: |
         set -euo pipefail
-        xcodegen generate --spec Project.yml
+        xcodegen generate --spec project.yml
         test -d FilterKit.xcodeproj
 
-    - name: Build iOS application with current Xcode SDK
+    - name: Build iOS app
       shell: bash
       env:
         CONFIGURATION: ${{ inputs.configuration }}
@@ -86,13 +82,20 @@ runs:
         test -f "$APP_PATH/Info.plist"
         echo "FILTERKIT_APP_PATH=$APP_PATH" >> "$GITHUB_ENV"
 
-    - name: Sign final app Mach-O binaries with ldid
+    - name: Apply jailbreak entitlements with ldid
       shell: bash
+      env:
+        JAILBREAK_TARGET: ${{ inputs.jailbreak-target }}
       run: |
         set -euo pipefail
-        bash Build/Scripts/sign-app-ldid.sh "$FILTERKIT_APP_PATH" App/FilterKit.entitlements
+        case "$JAILBREAK_TARGET" in
+          rootless) ENTITLEMENTS=Config/Rootless-Dopamine.entitlements ;;
+          roothide) ENTITLEMENTS=Config/RootHide.entitlements ;;
+          *) exit 2 ;;
+        esac
+        bash Build/Scripts/sign-app-ldid.sh "$FILTERKIT_APP_PATH" "$ENTITLEMENTS"
 
-    - name: Resolve Theos install prefix and stage app bundle
+    - name: Stage app using target install prefix
       shell: bash
       env:
         JAILBREAK_TARGET: ${{ inputs.jailbreak-target }}
@@ -102,15 +105,14 @@ runs:
         case "$JAILBREAK_TARGET:$PREFIX" in
           rootless:/var/jb) ;;
           roothide:|roothide:/) ;;
-          *) echo "Unexpected Theos install prefix '$PREFIX' for $JAILBREAK_TARGET" >&2; exit 4 ;;
+          *) echo "Unexpected install prefix '$PREFIX'" >&2; exit 4 ;;
         esac
         rm -rf layout packages
         mkdir -p "layout${PREFIX}/Applications"
         ditto "$FILTERKIT_APP_PATH" "layout${PREFIX}/Applications/FilterKit.app"
-        echo "Theos install prefix: '${PREFIX}'"
         echo "FILTERKIT_PACKAGE_PREFIX=$PREFIX" >> "$GITHUB_ENV"
 
-    - name: Build DEB using selected Theos
+    - name: Build and validate DEB
       shell: bash
       env:
         JAILBREAK_TARGET: ${{ inputs.jailbreak-target }}
@@ -118,7 +120,7 @@ runs:
         set -euo pipefail
         gmake package FINALPACKAGE=1 THEOS="$THEOS" THEOS_PACKAGE_SCHEME="$THEOS_PACKAGE_SCHEME"
         DEB_COUNT="$(find packages -maxdepth 1 -type f -name '*.deb' | wc -l | tr -d ' ')"
-        [[ "$DEB_COUNT" = "1" ]] || { echo "Expected exactly one DEB, found $DEB_COUNT" >&2; exit 5; }
+        [[ "$DEB_COUNT" = "1" ]] || { echo "Expected one DEB, got $DEB_COUNT" >&2; exit 5; }
         DEB_PATH="$(find packages -maxdepth 1 -type f -name '*.deb' -print -quit)"
         test -n "$DEB_PATH"
         dpkg-deb --info "$DEB_PATH"
@@ -126,31 +128,31 @@ runs:
         rm -rf "$EXTRACTED" && mkdir -p "$EXTRACTED"
         dpkg-deb -x "$DEB_PATH" "$EXTRACTED"
         APP_BUNDLE="$(find "$EXTRACTED" -type d -name FilterKit.app -print -quit)"
-        test -n "$APP_BUNDLE" || { echo "FilterKit.app missing from DEB payload" >&2; exit 6; }
-        APP_EXEC="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP_BUNDLE/Info.plist")"
-        test -f "$APP_BUNDLE/$APP_EXEC"
-        file "$APP_BUNDLE/$APP_EXEC" | grep -q 'Mach-O'
+        test -n "$APP_BUNDLE"
+        EXECUTABLE="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP_BUNDLE/Info.plist")"
+        test -f "$APP_BUNDLE/$EXECUTABLE"
+        file "$APP_BUNDLE/$EXECUTABLE" | grep -q Mach-O
         case "$JAILBREAK_TARGET:$APP_BUNDLE" in
           rootless:*"/var/jb/Applications/FilterKit.app") ;;
           roothide:*"/Applications/FilterKit.app") ;;
-          *) echo "Payload path does not match target: $APP_BUNDLE" >&2; exit 7 ;;
+          *) echo "Payload path does not match target: $APP_BUNDLE" >&2; exit 6 ;;
         esac
         dpkg-deb --contents "$DEB_PATH"
         mkdir -p "$RUNNER_TEMP/FilterKitArtifacts"
-        cp "$DEB_PATH" "$RUNNER_TEMP/FilterKitArtifacts/FilterKit-${JAILBREAK_TARGET}-0.0.37.deb"
-        shasum -a 256 "$RUNNER_TEMP/FilterKitArtifacts/FilterKit-${JAILBREAK_TARGET}-0.0.37.deb" | tee "$RUNNER_TEMP/FilterKitArtifacts/SHA256SUMS.txt"
+        cp "$DEB_PATH" "$RUNNER_TEMP/FilterKitArtifacts/FilterKit-${JAILBREAK_TARGET}-0.0.4-F1.deb"
+        shasum -a 256 "$RUNNER_TEMP/FilterKitArtifacts/FilterKit-${JAILBREAK_TARGET}-0.0.4-F1.deb" > "$RUNNER_TEMP/FilterKitArtifacts/SHA256SUMS.txt"
         {
+          echo "version=0.0.4"
           echo "target=$JAILBREAK_TARGET"
           echo "theos_repository=$THEOS_REPOSITORY"
           echo "theos_scheme=$THEOS_PACKAGE_SCHEME"
           echo "install_prefix=$FILTERKIT_PACKAGE_PREFIX"
-          echo "package=$DEB_PATH"
         } > "$RUNNER_TEMP/FilterKitArtifacts/BUILD-INFO.txt"
 
     - name: Upload DEB artifact
       uses: actions/upload-artifact@v7
       with:
-        name: FilterKit-${{ inputs.jailbreak-target }}-0.0.37-deb
+        name: FilterKit-${{ inputs.jailbreak-target }}-0.0.4-F1-deb
         path: ${{ runner.temp }}/FilterKitArtifacts/*
         if-no-files-found: error
         retention-days: 30

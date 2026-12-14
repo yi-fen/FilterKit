@@ -1,10 +1,10 @@
 Package: com.filterkit.app
 Name: FilterKit
-Version: 0.0.37
+Version: 0.0.4-f1
 Architecture: iphoneos-arm64
-Description: FilterKit jailbreak plugin deployment and management application.
+Description: FilterKit 3.0 jailbreak application for managing plugin injection and inventory.
 Maintainer: FilterKit Project
 Author: FilterKit Project
 Section: Applications
 Priority: optional
-Depends: firmware (>= 15.0), ellekit
+Depends: firmware (>= 15.0)

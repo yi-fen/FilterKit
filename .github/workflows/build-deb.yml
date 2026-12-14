@@ -1,10 +1,10 @@
-name: FilterKit Rootless and roothide DEB Build
+name: FilterKit 0.0.4-F1 DEB Build
 
 on:
   workflow_dispatch:
     inputs:
       target:
-        description: Build target (Rootful is intentionally unsupported)
+        description: Select jailbreak package target
         required: true
         type: choice
         options:
@@ -23,18 +23,16 @@ on:
 permissions:
   contents: read
 
-# Each jailbreak target is an independent job. No select-targets job,
-# generated matrix, or target-selection script is required.
 jobs:
   build-rootless:
-    name: Build Rootless DEB (official Theos)
+    name: Build Rootless DEB
     if: ${{ inputs.target == 'both' || inputs.target == 'rootless' }}
     runs-on: macos-latest
     timeout-minutes: 60
     steps:
       - name: Checkout source
         uses: actions/checkout@v7
-      - name: Build Rootless package
+      - name: Build package
         uses: ./.github/actions/build-deb
         with:
           jailbreak-target: rootless
@@ -43,14 +41,14 @@ jobs:
           configuration: ${{ inputs.configuration }}
 
   build-roothide:
-    name: Build roothide DEB (roothide Theos)
+    name: Build RootHide DEB
     if: ${{ inputs.target == 'both' || inputs.target == 'roothide' }}
     runs-on: macos-latest
     timeout-minutes: 60
     steps:
       - name: Checkout source
         uses: actions/checkout@v7
-      - name: Build roothide package
+      - name: Build package
         uses: ./.github/actions/build-deb
         with:
           jailbreak-target: roothide
