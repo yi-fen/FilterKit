@@ -9,7 +9,8 @@ public struct DpkgInventoryScanner: Sendable {
                      fileExists: (@Sendable (String) -> Bool)? = nil)
         -> (packages: [DiscoveredPluginPackage], warnings: [String], complete: Bool) {
         let pathMapper = JailbreakPackagePathMapper(jailbreakRoot: jailbreakRoot, rootHidePathTranslator: rootHidePathTranslator)
-        let pathExists: @Sendable (String) -> Bool = fileExists ?? { fileManager.fileExists(atPath: $0) }
+        let fm = SendableFileManager(fileManager)
+        let pathExists: @Sendable (String) -> Bool = fileExists ?? { fm.fileManager.fileExists(atPath: $0) }
         var warnings: [String] = []
         var result: [String: DiscoveredPluginPackage] = [:]
         var readableDatabases = 0
