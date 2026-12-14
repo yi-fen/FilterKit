@@ -1,6 +1,6 @@
 name: FilterKit
 options:
-  bundleIdPrefix: com.filterkit
+  bundleIdPrefix: cn.yfen.filterkit
   deploymentTarget:
     iOS: "15.0"
 settings:
