@@ -9,7 +9,7 @@ settings:
     IPHONEOS_DEPLOYMENT_TARGET: "15.0"
 targets:
   FilterKitRuntimeBridge:
-    type: library.static
+    type: framework.static
     platform: iOS
     sources:
       - path: Sources/FilterKitRuntimeBridge
@@ -17,6 +17,7 @@ targets:
       base:
         PRODUCT_MODULE_NAME: FilterKitRuntimeBridge
         DEFINES_MODULE: YES
+        SKIP_INSTALL: YES
   FilterKitCore:
     type: framework
     platform: iOS
