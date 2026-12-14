@@ -1,6 +1,6 @@
 name: FilterKit
 options:
-  bundleIdPrefix: cn.yfen.filterkit
+  bundleIdPrefix: cn.yfen
   deploymentTarget:
     iOS: "15.0"
 settings:
@@ -27,7 +27,7 @@ targets:
       - target: FilterKitRuntimeBridge
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.filterkit.core
+        PRODUCT_BUNDLE_IDENTIFIER: cn.yfen.filterkit.core
         DEFINES_MODULE: YES
         SKIP_INSTALL: YES
   FilterKitCoreTests:
@@ -39,7 +39,7 @@ targets:
       - target: FilterKitCore
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.filterkit.coretests
+        PRODUCT_BUNDLE_IDENTIFIER: cn.yfen.filterkit.coretests
   FilterKit:
     type: application
     platform: iOS
@@ -49,7 +49,7 @@ targets:
       - target: FilterKitCore
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.filterkit.app
+        PRODUCT_BUNDLE_IDENTIFIER: cn.yfen.filterkit
         INFOPLIST_KEY_CFBundleDisplayName: FilterKit
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
