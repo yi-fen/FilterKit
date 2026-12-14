@@ -1,5 +1,7 @@
 #if canImport(SwiftUI)
 import SwiftUI
+import UIKit
+import ObjectiveC.runtime
 import FilterKitCore
 
 @main
@@ -19,7 +21,9 @@ final class FilterKitAppStore: ObservableObject {
     @Published var statusMessage: String?
     @Published var inventoryWarnings: [String] = []
     @Published var lastInventoryResult: InventoryReconciliationResult?
+    private var hasAttemptedInitialInventoryScan = false
 
+    private let runtimeController = FilterPlistRuntimeController()
     private let appRepository: ApplicationRepository
     private let pluginRepository: PluginRepository
     private let sourceRepository: PluginSourceRepository
@@ -51,6 +55,12 @@ final class FilterKitAppStore: ObservableObject {
             sources = try await configuredSources.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
             relationControls = try await controls
         } catch { statusMessage = "读取数据失败：\(error.localizedDescription)" }
+    }
+
+    func ensureInitialInventoryScan() async {
+        guard !hasAttemptedInitialInventoryScan else { return }
+        hasAttemptedInitialInventoryScan = true
+        await scanDeviceInventory()
     }
 
     func scanDeviceInventory() async {
@@ -86,9 +96,18 @@ final class FilterKitAppStore: ObservableObject {
 
     func setRelationEnabled(_ enabled: Bool, plugin: Plugin, application: InstalledApplication) async {
         do {
+            var controls = try await relationControlRepository.all()
+            let key = PluginApplicationControl.key(pluginID: plugin.id, bundleIdentifier: application.bundleIdentifier)
+            if let index = controls.firstIndex(where: { $0.id == key }) {
+                controls[index].isEnabled = enabled
+            } else {
+                controls.append(.init(pluginID: plugin.id, bundleIdentifier: application.bundleIdentifier, isEnabled: enabled))
+            }
+            try runtimeController.synchronizeRelations(plugin: plugin, controls: controls)
             try await relationControlService.setEnabled(enabled, pluginID: plugin.id, bundleIdentifier: application.bundleIdentifier)
             await reload()
-        } catch { statusMessage = error.localizedDescription }
+            statusMessage = "已更新该 APP 的插件过滤规则。请完全退出并重新打开目标 APP 后生效。"
+        } catch { statusMessage = "未能安全修改注入规则，开关未生效：\(error.localizedDescription)" }
     }
 
     func addPlugin(name: String, bundleID: String) async {
@@ -102,24 +121,38 @@ final class FilterKitAppStore: ObservableObject {
     }
 
     func setPluginEnabled(_ enabled: Bool, plugin: Plugin) async {
-        var updated = plugin; updated.isGloballyEnabled = enabled
-        do { try await pluginRepository.upsert(updated); await reload() }
-        catch { statusMessage = error.localizedDescription }
+        do {
+            try runtimeController.setPluginEnabled(enabled, plugin: plugin)
+            var updated = plugin; updated.isGloballyEnabled = enabled
+            try await pluginRepository.upsert(updated)
+            await reload()
+            statusMessage = enabled
+                ? "已恢复插件 Filter Plist。请完全退出并重新打开目标 APP 后生效。"
+                : "已停用该插件的 Filter Plist。请完全退出并重新打开目标 APP 后生效。"
+        } catch { statusMessage = "插件运行状态未改变：\(error.localizedDescription)" }
     }
 
     func addExtendedRelation(_ bundleID: String, to plugin: Plugin) async {
         let id = bundleID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard Self.validBundleID(id) else { statusMessage = "Bundle ID 格式无效。"; return }
         var updated = plugin; updated.extendedBundleIdentifiers.insert(id)
-        do { try await relationLifecycleService.replaceExtendedRelations(pluginID: plugin.id, with: updated.extendedBundleIdentifiers); await reload() }
-        catch { statusMessage = error.localizedDescription }
+        do {
+            let controls = try await relationControlRepository.all()
+            try runtimeController.synchronizeRelations(plugin: updated, controls: controls)
+            try await relationLifecycleService.replaceExtendedRelations(pluginID: plugin.id, with: updated.extendedBundleIdentifiers)
+            await reload()
+            statusMessage = "扩展关联已写入 Filter Plist。请重新打开目标 APP 后生效。"
+        } catch { statusMessage = "扩展关联未能安全写入：\(error.localizedDescription)" }
     }
 
     func removeExtendedRelation(_ bundleID: String, from plugin: Plugin) async {
         var updated = plugin; updated.extendedBundleIdentifiers.remove(bundleID)
         do {
+            let controls = try await relationControlRepository.all()
+            try runtimeController.synchronizeRelations(plugin: updated, controls: controls)
             try await relationLifecycleService.replaceExtendedRelations(pluginID: plugin.id, with: updated.extendedBundleIdentifiers)
             await reload()
+            statusMessage = "扩展关联已从 Filter Plist 中移除。请重新打开目标 APP 后生效。"
         }
         catch { statusMessage = error.localizedDescription }
     }
@@ -187,11 +220,14 @@ struct ApplicationsScreen: View {
                 NavigationLink {
                     ApplicationDetailScreen(application: app)
                 } label: {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(app.displayName).font(.body)
-                        Text(app.bundleIdentifier).font(.caption).foregroundStyle(.secondary)
-                        Text("关联插件：\(PluginRelationQuery.plugins(for: app, from: store.plugins).count)")
-                            .font(.caption2).foregroundStyle(.secondary)
+                    HStack(spacing: 12) {
+                        ApplicationIconView(application: app, size: 42)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(app.displayName).font(.body)
+                            Text(app.bundleIdentifier).font(.caption).foregroundStyle(.secondary)
+                            Text("关联插件：\(PluginRelationQuery.plugins(for: app, from: store.plugins).count)")
+                                .font(.caption2).foregroundStyle(.secondary)
+                        }
                     }
                 }
             }
@@ -205,7 +241,8 @@ struct ApplicationsScreen: View {
             }
         }
         .sheet(isPresented: $showingAdd) { AddApplicationSheet() }
-        .refreshable { await store.reload() }
+        .onAppear { Task { await store.ensureInitialInventoryScan() } }
+        .refreshable { await store.scanDeviceInventory() }
     }
 }
 
@@ -223,8 +260,6 @@ struct ApplicationDetailScreen: View {
                 if let build = current.version { KeyValueRow(title: "构建版本", value: build) }
                 if let path = current.bundleURL { KeyValueRow(title: "安装路径", value: path) }
                 KeyValueRow(title: "应用类型", value: current.isSystemApplication ? "系统应用" : (current.isJailbreakApplication ? "越狱应用" : "用户应用"))
-                Text("下方开关分别控制每个关联插件在此 APP 中是否允许运行。")
-                    .font(.caption).foregroundStyle(.secondary)
             }
             Section("关联插件 · \(associated.count)") {
                 if associated.isEmpty { Text("没有发现关联插件").foregroundStyle(.secondary) }
@@ -233,11 +268,11 @@ struct ApplicationDetailScreen: View {
                         HStack {
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(plugin.name)
-                                Text(plugin.isGloballyEnabled ? "插件全局开关：开启" : "插件全局开关：关闭")
+                                Text("插件全局状态：\(plugin.isGloballyEnabled ? "允许运行" : "已停用")")
                                     .font(.caption).foregroundStyle(.secondary)
                             }
                             Spacer()
-                            Toggle("此 APP 中启用", isOn: Binding(
+                            Toggle("此 APP 中允许运行", isOn: Binding(
                                 get: { store.relationEnabled(plugin: plugin, application: current) },
                                 set: { value in Task { await store.setRelationEnabled(value, plugin: plugin, application: current) } }
                             )).labelsHidden()
@@ -262,12 +297,21 @@ struct PluginsScreen: View {
             if visible.isEmpty { EmptyStateView(title: "暂无插件记录", symbol: "puzzlepiece.extension", message: "点击右上角云刷新按钮扫描已安装 DPKG 软件包及其 dylib / Filter Plist 组件。") }
             ForEach(visible) { plugin in
                 NavigationLink { PluginDetailScreen(plugin: plugin) } label: {
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack { Text(plugin.name); Spacer(); Text(plugin.isGloballyEnabled ? "运行" : "已关闭").font(.caption).foregroundStyle(plugin.isGloballyEnabled ? .green : .secondary) }
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack { Text(plugin.name); Spacer(); Text(plugin.isGloballyEnabled ? "运行" : "已停用").font(.caption).foregroundStyle(plugin.isGloballyEnabled ? .green : .secondary) }
                         Text(plugin.packageIdentifier ?? plugin.bundleIdentifier ?? "独立文件插件").font(.caption).foregroundStyle(.secondary)
                         if plugin.packageIdentifier != nil { Text("DPKG 软件包 · \(plugin.components.count) 个组件").font(.caption2).foregroundStyle(.secondary) }
-                        let count = OriginalFilterRelationParser.relationsBestEffort(for: plugin).count
-                        Text("关联目标：\(count)").font(.caption2).foregroundStyle(.secondary)
+                        let relatedApps = PluginRelationQuery.applications(for: plugin, from: store.applications)
+                        HStack(spacing: 8) {
+                            ForEach(relatedApps.prefix(6)) { app in
+                                HStack(spacing: 4) {
+                                    ApplicationIconView(application: app, size: 24)
+                                    Text(app.displayName).font(.caption2).lineLimit(1)
+                                }
+                            }
+                            if relatedApps.count > 6 { Text("+\(relatedApps.count - 6)").font(.caption2).foregroundStyle(.secondary) }
+                            if relatedApps.isEmpty { Text("尚无已发现的目标 APP").font(.caption2).foregroundStyle(.secondary) }
+                        }
                     }
                 }
                 .swipeActions { Button(plugin.isGloballyEnabled ? "关闭运行" : "允许运行") { Task { await store.setPluginEnabled(!plugin.isGloballyEnabled, plugin: plugin) } }.tint(plugin.isGloballyEnabled ? .orange : .green) }
@@ -282,7 +326,8 @@ struct PluginsScreen: View {
             }
         }
         .sheet(isPresented: $showingAdd) { AddPluginSheet() }
-        .refreshable { await store.reload() }
+        .onAppear { Task { await store.ensureInitialInventoryScan() } }
+        .refreshable { await store.scanDeviceInventory() }
     }
 }
 
@@ -306,8 +351,8 @@ struct PluginDetailScreen: View {
                 if let ownership = current.ownership { KeyValueRow(title: "文件归属", value: ownership.rawValue) }
                 KeyValueRow(title: "库存状态", value: current.isReadyForInjection ? "组件可用" : "暂不可注入")
                 if let version = current.packageVersion { KeyValueRow(title: "软件包版本", value: version) }
-                Toggle("插件全局运行", isOn: Binding(get: { current.isGloballyEnabled }, set: { value in Task { await store.setPluginEnabled(value, plugin: current) } }))
-                Text("关闭后该插件不允许运行；不会修改任何 APP 的注入开关。").font(.caption).foregroundStyle(.secondary)
+                Toggle("插件全局允许运行", isOn: Binding(get: { current.isGloballyEnabled }, set: { value in Task { await store.setPluginEnabled(value, plugin: current) } }))
+                Text("关闭会临时移出该插件的 Filter Plist；重新开启会恢复。已运行中的 APP 不会被强制结束，需退出后重新打开。若 Plist 结构不支持安全修改，操作会失败且开关保持原值。").font(.caption).foregroundStyle(.secondary)
             }
             Section(current.packageIdentifier == nil ? "插件文件组件" : "DPKG 软件包组件") {
                 if current.components.isEmpty { Text("尚无自动发现的组件").foregroundStyle(.secondary) }
@@ -335,7 +380,15 @@ struct PluginDetailScreen: View {
             Section("关联 APP") {
                 let apps = PluginRelationQuery.applications(for: current, from: store.applications)
                 if apps.isEmpty { Text("当前没有匹配到已登记 APP").foregroundStyle(.secondary) }
-                ForEach(apps) { app in Text("\(app.displayName) · \(app.bundleIdentifier)").font(.footnote) }
+                ForEach(apps) { app in
+                    HStack(spacing: 10) {
+                        ApplicationIconView(application: app, size: 32)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(app.displayName).font(.footnote)
+                            Text(app.bundleIdentifier).font(.caption2).foregroundStyle(.secondary)
+                        }
+                    }
+                }
             }
             Section { Button("移除本地插件记录", role: .destructive) { showingDelete = true } }
         }
@@ -433,9 +486,70 @@ private struct AddSourceSheet: View {
     var body: some View { NavigationView { Form { TextField("源名称", text: $name); TextField("https://example.com/", text: $url).textInputAutocapitalization(.never).keyboardType(.URL).autocorrectionDisabled() }
         .navigationTitle("添加插件源").toolbar { ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }; ToolbarItem(placement: .confirmationAction) { Button("保存") { Task { await store.addSource(name: name, urlString: url); dismiss() } }.disabled(name.isEmpty || url.isEmpty) } } } }
 }
-#endif
 
-private struct EmptyStateView: View {
+private enum ApplicationIconProvider {
+    private static let cache = NSCache<NSString, UIImage>()
+
+    static func icon(bundleIdentifier: String, scale: CGFloat) -> UIImage? {
+        let key = "\(bundleIdentifier.lowercased())|\(Int(scale * 100))" as NSString
+        if let cached = cache.object(forKey: key) { return cached }
+        // Same runtime-checked SpringBoard icon selector used by the historical FilterKit
+        // ApplicationIconProvider (adapted from the TrollFools-oriented implementation).
+        let selector = NSSelectorFromString("_applicationIconImageForBundleIdentifier:format:scale:")
+        guard let method = class_getClassMethod(UIImage.self, selector) else { return nil }
+        typealias IconFunction = @convention(c) (AnyClass, Selector, NSString, Int32, CGFloat) -> UIImage?
+        let function = unsafeBitCast(method_getImplementation(method), to: IconFunction.self)
+        guard let image = function(UIImage.self, selector, bundleIdentifier as NSString, 0, scale) else { return nil }
+        let cost = max(Int(image.size.width * image.scale * image.size.height * image.scale * 4), 1)
+        cache.setObject(image, forKey: key, cost: cost)
+        return image
+    }
+}
+
+struct ApplicationIconView: View {
+    let application: InstalledApplication
+    var size: CGFloat = 36
+
+    var body: some View {
+        Group {
+            if let image = Self.loadImage(application: application) {
+                Image(uiImage: image).resizable().scaledToFit()
+            } else {
+                Image(systemName: "app.fill").resizable().scaledToFit().padding(size * 0.2)
+                    .foregroundStyle(.secondary).background(Color.secondary.opacity(0.12))
+            }
+        }
+        .frame(width: size, height: size)
+        .clipShape(RoundedRectangle(cornerRadius: size * 0.22, style: .continuous))
+    }
+
+    private static func loadImage(application: InstalledApplication) -> UIImage? {
+        if let cached = ApplicationIconProvider.icon(bundleIdentifier: application.bundleIdentifier, scale: UIScreen.main.scale) {
+            return cached
+        }
+        guard let path = application.bundleURL else { return nil }
+        let bundle = URL(fileURLWithPath: path, isDirectory: true)
+        guard let info = NSDictionary(contentsOf: bundle.appendingPathComponent("Info.plist")) as? [String: Any] else { return nil }
+        var names: [String] = []
+        for key in ["CFBundleIcons", "CFBundleIcons~ipad"] {
+            if let icons = info[key] as? [String: Any],
+               let primary = icons["CFBundlePrimaryIcon"] as? [String: Any],
+               let files = primary["CFBundleIconFiles"] as? [String] { names.append(contentsOf: files.reversed()) }
+        }
+        if let legacy = info["CFBundleIconFiles"] as? [String] { names.append(contentsOf: legacy.reversed()) }
+        for name in names {
+            for candidate in [name, name + "@3x", name + "@2x"] {
+                for ext in ["png", "jpg", "jpeg"] {
+                    let file = bundle.appendingPathComponent(candidate).appendingPathExtension(ext)
+                    if let image = UIImage(contentsOfFile: file.path) { return image }
+                }
+            }
+        }
+        return nil
+    }
+}
+
+struct EmptyStateView: View {
     let title: String
     let symbol: String
     let message: String
@@ -453,3 +567,4 @@ private struct KeyValueRow: View {
     let value: String
     var body: some View { HStack { Text(title); Spacer(); Text(value).foregroundStyle(.secondary).multilineTextAlignment(.trailing).textSelection(.enabled) } }
 }
+#endif

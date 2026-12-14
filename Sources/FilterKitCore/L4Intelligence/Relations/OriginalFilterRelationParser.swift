@@ -22,7 +22,12 @@ public enum OriginalFilterRelationParser {
             }
         }
         for path in plugin.originalFilterFiles {
-            let data = try Data(contentsOf: URL(fileURLWithPath: path))
+            let live = URL(fileURLWithPath: path)
+            let backup = URL(fileURLWithPath: path + ".filterkit-original")
+            let disabled = URL(fileURLWithPath: path + ".filterkit-disabled")
+            let source = FileManager.default.fileExists(atPath: backup.path) ? backup
+                : (FileManager.default.fileExists(atPath: live.path) ? live : disabled)
+            let data = try Data(contentsOf: source)
             for bundleID in try bundleIdentifiers(from: data) {
                 result.insert(PluginApplicationRelation(pluginID: plugin.id,
                     bundleIdentifier: bundleID, origin: .originalPlist))
@@ -45,7 +50,12 @@ public enum OriginalFilterRelationParser {
             }
         }
         for path in plugin.originalFilterFiles {
-            guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+            let live = URL(fileURLWithPath: path)
+            let backup = URL(fileURLWithPath: path + ".filterkit-original")
+            let disabled = URL(fileURLWithPath: path + ".filterkit-disabled")
+            let source = FileManager.default.fileExists(atPath: backup.path) ? backup
+                : (FileManager.default.fileExists(atPath: live.path) ? live : disabled)
+            guard let data = try? Data(contentsOf: source),
                   let bundleIDs = try? bundleIdentifiers(from: data) else { continue }
             for bundleID in bundleIDs {
                 result.insert(PluginApplicationRelation(pluginID: plugin.id,

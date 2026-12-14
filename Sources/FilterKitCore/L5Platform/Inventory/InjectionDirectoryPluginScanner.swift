@@ -26,8 +26,17 @@ public struct InjectionDirectoryPluginScanner: Sendable {
                     includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey], options: [.skipsHiddenFiles])
                 scannedDirectories.append(normalized.path)
                 let dylibs = entries.filter { $0.pathExtension.lowercased() == "dylib" && fileManager.fileExists(atPath: $0.path) }
-                let plists = Dictionary(entries.filter { $0.pathExtension.lowercased() == "plist" && fileManager.fileExists(atPath: $0.path) }
-                    .map { ($0.deletingPathExtension().lastPathComponent, $0) }, uniquingKeysWith: { first, _ in first })
+                var plistByDylibName: [String: URL] = [:]
+                for entry in entries where fileManager.fileExists(atPath: entry.path) {
+                    let name = entry.lastPathComponent
+                    if name.lowercased().hasSuffix(".plist.filterkit-disabled") {
+                        let stem = String(name.dropLast(".plist.filterkit-disabled".count))
+                        plistByDylibName[stem] = URL(fileURLWithPath: entry.path.replacingOccurrences(of: ".filterkit-disabled", with: ""))
+                    } else if entry.pathExtension.lowercased() == "plist" {
+                        plistByDylibName[entry.deletingPathExtension().lastPathComponent] = entry
+                    }
+                }
+                let plists = plistByDylibName
                 for dylib in dylibs {
                     let physical = canonical(dylib.path)
                     let plist = plists[dylib.deletingPathExtension().lastPathComponent]
@@ -41,7 +50,10 @@ public struct InjectionDirectoryPluginScanner: Sendable {
                         }
                         continue // the whole DEB remains one plugin row
                     }
-                    let metadata = plist.flatMap { readMetadata(at: $0) }
+                    let metadata = plist.flatMap { candidate in
+                        let disabled = URL(fileURLWithPath: candidate.path + ".filterkit-disabled")
+                        return readMetadata(at: fileManager.fileExists(atPath: candidate.path) ? candidate : disabled)
+                    }
                     // Absence from dpkg .list cannot prove non-ownership: maintainer scripts
                     // may create files that are intentionally absent from the file manifest.
                     let item = DiscoveredStandalonePlugin(displayName: metadata?.name ?? dylib.deletingPathExtension().lastPathComponent,

@@ -1,6 +1,6 @@
-Package: com.filterkit.app
+Package: cn.yfen.filterkit
 Name: FilterKit
-Version: 0.0.4-f1
+Version: 0.0.5
 Architecture: iphoneos-arm64
 Description: FilterKit 3.0 jailbreak application for managing plugin injection and inventory.
 Maintainer: FilterKit Project

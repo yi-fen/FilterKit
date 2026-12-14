@@ -2,7 +2,76 @@ import XCTest
 @testable import FilterKitCore
 
 final class FilterKitCoreTests: XCTestCase {
-    func testVersionStartsAt004F1() { XCTAssertEqual(FilterKitVersion.build, "0.0.4") ; XCTAssertEqual(FilterKitVersion.revision, "0.0.4-F1") }
+    func testVersionStartsAt005() { XCTAssertEqual(FilterKitVersion.build, "0.0.5"); XCTAssertEqual(FilterKitVersion.revision, "0.0.5") }
+
+    func testGlobalPluginSwitchMovesAllFilterPlistsOutOfInjectionDiscoveryAndRestoresThem() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let plist = root.appendingPathComponent("Example.plist")
+        let data = try PropertyListSerialization.data(fromPropertyList: ["Filter": ["Bundles": ["com.example.app"]]], format: .xml, options: 0)
+        try data.write(to: plist)
+        let plugin = Plugin(name: "Example", originalFilterFiles: [plist.path])
+        let controller = FilterPlistRuntimeController()
+        try controller.setPluginEnabled(false, plugin: plugin)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: plist.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: plist.path + ".filterkit-disabled"))
+        try controller.setPluginEnabled(true, plugin: plugin)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: plist.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: plist.path + ".filterkit-disabled"))
+    }
+
+    func testPerApplicationSwitchRewritesOnlyBundleFilterAndPreservesOriginalBackup() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let plist = root.appendingPathComponent("Example.plist")
+        let source: [String: Any] = ["Filter": ["Bundles": ["com.example.a", "com.example.b"]], "Name": "Example"]
+        let data = try PropertyListSerialization.data(fromPropertyList: source, format: .xml, options: 0)
+        try data.write(to: plist)
+        let plugin = Plugin(name: "Example", originalFilterFiles: [plist.path])
+        let controller = FilterPlistRuntimeController()
+        try controller.synchronizeRelations(plugin: plugin, controls: [
+            .init(pluginID: plugin.id, bundleIdentifier: "com.example.a", isEnabled: false)
+        ])
+        let changed = try PropertyListSerialization.propertyList(from: Data(contentsOf: plist), options: [], format: nil) as! [String: Any]
+        let filter = changed["Filter"] as! [String: Any]
+        XCTAssertEqual(filter["Bundles"] as? [String], ["com.example.b"])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: plist.path + ".filterkit-original"))
+        XCTAssertEqual(try OriginalFilterRelationParser.bundleIdentifiers(from: Data(contentsOf: URL(fileURLWithPath: plist.path + ".filterkit-original"))), ["com.example.a", "com.example.b"])
+        try controller.restoreOriginalPlists(plugin: plugin)
+        XCTAssertEqual(try Data(contentsOf: plist), data)
+    }
+
+    func testFilterBackupRejectsPackageVersionChangeInsteadOfOverwritingUpgradedPlist() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let plist = root.appendingPathComponent("Example.plist")
+        let data = try PropertyListSerialization.data(fromPropertyList: ["Filter": ["Bundles": ["com.example.a"]]], format: .xml, options: 0)
+        try data.write(to: plist)
+        let controller = FilterPlistRuntimeController()
+        let original = Plugin(name: "Example", packageIdentifier: "com.example.tweak", packageVersion: "1.0", components: [
+            .init(path: root.appendingPathComponent("Example.dylib").path, kind: .dynamicLibrary, presence: .present),
+            .init(path: plist.path, kind: .filterPlist, presence: .present)
+        ], originalFilterFiles: [plist.path], isInventoryManaged: true)
+        try controller.synchronizeRelations(plugin: original, controls: [])
+        var upgraded = original
+        upgraded.packageVersion = "2.0"
+        XCTAssertThrowsError(try controller.synchronizeRelations(plugin: upgraded, controls: []))
+    }
+
+    func testPerApplicationSwitchRejectsFilterPlistsWithOtherMatchCriteria() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let plist = root.appendingPathComponent("Example.plist")
+        let data = try PropertyListSerialization.data(fromPropertyList: ["Filter": ["Bundles": ["com.example.a"], "Executables": ["Example"]]], format: .xml, options: 0)
+        try data.write(to: plist)
+        let plugin = Plugin(name: "Example", originalFilterFiles: [plist.path])
+        XCTAssertThrowsError(try FilterPlistRuntimeController().synchronizeRelations(plugin: plugin,
+            controls: [.init(pluginID: plugin.id, bundleIdentifier: "com.example.a", isEnabled: false)]))
+    }
 
     func testPluginGlobalAndPerApplicationPluginSwitchAreTheOnlyTwoLevels() {
         let plugin = Plugin(name: "Example", isGloballyEnabled: true)

@@ -17,9 +17,8 @@ public struct JailbreakPathContextFactory: Sendable {
                     return FileManager.default.fileExists(atPath: path, isDirectory: &flag) && flag.boolValue
                 },
                 isRegularFile: @escaping @Sendable (String) -> Bool = { path in
-                    if (try? FileManager.default.destinationOfSymbolicLink(atPath: path)) != nil { return false }
-                    guard let attrs = try? FileManager.default.attributesOfItem(atPath: path) else { return false }
-                    return (attrs[.type] as? FileAttributeType) == .typeRegular
+                    guard let values = try? URL(fileURLWithPath: path).resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]) else { return false }
+                    return values.isRegularFile == true && values.isSymbolicLink != true
                 },
                 isSymbolicLink: @escaping @Sendable (String) -> Bool = { path in
                     (try? FileManager.default.destinationOfSymbolicLink(atPath: path)) != nil

@@ -1,12 +1,12 @@
-# FilterKit 3.0 — 0.0.4-F1
+# FilterKit 3.0 — 0.0.5
 
 FilterKit 3.0 is being rebuilt on a six-layer architecture. This build adds read-only discovery of installed iOS applications and installed plugin packages for Rootless / RootHide environments.
 
 ## Current version
 
 - Marketing version: `3.0`
-- Build: `0.0.4`
-- Revision: `0.0.4-F1`
+- Build: `0.0.5`
+- Revision: `0.0.5`
 
 ## Product pages
 
@@ -21,6 +21,14 @@ The only runtime control layers remain:
 - one independent switch per APP × plugin relation (Application detail).
 
 No APP-wide injection switch and no third switch layer are introduced.
+
+## 0.0.5 work
+
+- The Applications and Plugins pages trigger one shared automatic inventory scan on first entry per app launch; manual refresh remains available.
+- App icons appear in the Applications list and next to related target apps on the Plugins page. Lookup uses the runtime-checked SpringBoard icon selector from the historical TrollFools-oriented provider, then falls back to bundle icon resources.
+- Application-detail switches are labelled as APP × plugin controls; the misleading global-switch wording and explanatory sentence were removed from the Application information section.
+- Plugin-global and APP × plugin switches now update the on-disk Filter Plist configuration. Changes apply to newly launched processes; an already-running app is not force-ejected.
+- Unsupported Filter Plist shapes fail closed instead of changing only the UI state.
 
 ## F0 inventory work
 
@@ -49,4 +57,6 @@ See `Documentation/0.0.4-F0-真实APP与插件库存发现.md` for the source au
 
 ## GitHub DEB build (F1)
 
-Use Actions → **FilterKit 0.0.4-F1 DEB Build** → Run workflow. Select `rootless`, `roothide`, or `both`; each target is built with its matching Theos distribution and uploaded as a separate artifact. See `Documentation/0.0.4-F1-GitHub在线DEB构建.md`.
+Use Actions → **FilterKit 0.0.5 DEB Build** → Run workflow. Select `rootless`, `roothide`, or `both`; each target is built with its matching Theos distribution and uploaded as a separate artifact. See `Documentation/0.0.4-F1-GitHub在线DEB构建.md`.
+
+See `Documentation/0.0.5-自动库存扫描-APP图标-双开关真实执行.md` for implementation details and device-verification limits.

@@ -149,6 +149,19 @@ final class InventoryTests: XCTestCase {
 }
 
 extension InventoryTests {
+    func testInjectionScannerKeepsGloballyDisabledFilterPlistDiscoverable() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let dylib = root.appendingPathComponent("Example.dylib")
+        let disabledPlist = root.appendingPathComponent("Example.plist.filterkit-disabled")
+        try Data([0x4d, 0x5a]).write(to: dylib)
+        try Data("<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>Filter</key><dict><key>Bundles</key><array><string>com.example.app</string></array></dict></dict></plist>".utf8).write(to: disabledPlist)
+        let result = InjectionDirectoryPluginScanner().scan(directories: [root], packages: [])
+        XCTAssertEqual(result.plugins.count, 1)
+        XCTAssertEqual(result.plugins.first?.plistPath, root.appendingPathComponent("Example.plist").path)
+    }
+
     func testInjectionDirectoryScannerPairsSameBasenameAndLeavesMissingPlistVisible() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }

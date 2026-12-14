@@ -95,6 +95,48 @@ runs:
         esac
         bash Build/Scripts/sign-app-ldid.sh "$FILTERKIT_APP_PATH" "$ENTITLEMENTS"
 
+    - name: Diagnose deployed main binary (read-only)
+      shell: bash
+      env:
+        JAILBREAK_TARGET: ${{ inputs.jailbreak-target }}
+      run: |
+        set -euo pipefail
+        APP="$FILTERKIT_APP_PATH"
+        EXEC="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP/Info.plist")"
+        BIN="$APP/$EXEC"
+        OUT="$RUNNER_TEMP/FilterKitArtifacts/main-binary-diagnostic.txt"
+        mkdir -p "$(dirname "$OUT")"
+        {
+          echo "## file"
+          file "$BIN"
+          echo "## lipo -info"
+          lipo -info "$BIN" 2>/dev/null || true
+          echo "## otool -L (dynamic dependencies)"
+          otool -L "$BIN"
+          echo "## load commands (dylib / rpath)"
+          otool -l "$BIN" | grep -E "LC_LOAD_DYLIB|LC_LOAD_WEAK_DYLIB|LC_RPATH|name |path " || true
+          echo "## undefined symbols (nm -U, head 80)"
+          nm -U "$BIN" 2>/dev/null | head -80 || true
+          echo "## bundle Mach-O inventory"
+          find "$APP" -type f -print0 | while IFS= read -r -d '' f; do
+            if file -b "$f" | grep -q Mach-O; then echo "$f"; fi
+          done
+          echo "## Frameworks directory"
+          ls -la "$APP/Frameworks" 2>/dev/null || echo "(no Frameworks dir)"
+          echo "## Info.plist keys"
+          /usr/libexec/PlistBuddy -c "Print" "$APP/Info.plist" 2>/dev/null || true
+          echo "## signature (codesign -dvvv)"
+          codesign -dvvv "$BIN" 2>&1 || true
+          echo "## embedded entitlements (ldid -e)"
+          ldid -e "$BIN" 2>/dev/null || true
+          echo "## embedded entitlements (codesign)"
+          codesign -d --entitlements - "$BIN" 2>&1 || true
+        } > "$OUT"
+        cat "$OUT"
+        if grep -E "FilterKitCore|FilterKitRuntimeBridge" "$OUT" | grep -q "dylib"; then
+          echo "WARNING: residual static-framework dynamic dependency detected in main binary." >&2
+        fi
+
     - name: Stage app using target install prefix
       shell: bash
       env:
@@ -139,10 +181,10 @@ runs:
         esac
         dpkg-deb --contents "$DEB_PATH"
         mkdir -p "$RUNNER_TEMP/FilterKitArtifacts"
-        cp "$DEB_PATH" "$RUNNER_TEMP/FilterKitArtifacts/FilterKit-${JAILBREAK_TARGET}-0.0.4-F1.deb"
-        shasum -a 256 "$RUNNER_TEMP/FilterKitArtifacts/FilterKit-${JAILBREAK_TARGET}-0.0.4-F1.deb" > "$RUNNER_TEMP/FilterKitArtifacts/SHA256SUMS.txt"
+        cp "$DEB_PATH" "$RUNNER_TEMP/FilterKitArtifacts/FilterKit-${JAILBREAK_TARGET}-0.0.5.deb"
+        shasum -a 256 "$RUNNER_TEMP/FilterKitArtifacts/FilterKit-${JAILBREAK_TARGET}-0.0.5.deb" > "$RUNNER_TEMP/FilterKitArtifacts/SHA256SUMS.txt"
         {
-          echo "version=0.0.4"
+          echo "version=0.0.5"
           echo "target=$JAILBREAK_TARGET"
           echo "theos_repository=$THEOS_REPOSITORY"
           echo "theos_scheme=$THEOS_PACKAGE_SCHEME"
@@ -150,9 +192,9 @@ runs:
         } > "$RUNNER_TEMP/FilterKitArtifacts/BUILD-INFO.txt"
 
     - name: Upload DEB artifact
-      uses: actions/upload-artifact@v7
+      uses: actions/upload-artifact@v4
       with:
-        name: FilterKit-${{ inputs.jailbreak-target }}-0.0.4-F1-deb
+        name: FilterKit-${{ inputs.jailbreak-target }}-0.0.5-deb
         path: ${{ runner.temp }}/FilterKitArtifacts/*
         if-no-files-found: error
         retention-days: 30
