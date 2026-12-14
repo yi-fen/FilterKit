@@ -19,7 +19,7 @@ targets:
         DEFINES_MODULE: YES
         SKIP_INSTALL: YES
   FilterKitCore:
-    type: framework
+    type: framework.static
     platform: iOS
     sources:
       - path: Sources/FilterKitCore
