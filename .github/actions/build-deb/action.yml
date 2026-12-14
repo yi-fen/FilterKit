@@ -123,6 +123,12 @@ runs:
           done
           echo "## Frameworks directory"
           ls -la "$APP/Frameworks" 2>/dev/null || echo "(no Frameworks dir)"
+          echo "## signature (codesign -dvvv)"
+          codesign -dvvv "$BIN" 2>&1 || true
+          echo "## embedded entitlements (ldid -e)"
+          ldid -e "$BIN" 2>/dev/null || true
+          echo "## embedded entitlements (codesign)"
+          codesign -d --entitlements - "$BIN" 2>&1 || true
         } > "$OUT"
         cat "$OUT"
         if grep -E "FilterKitCore|FilterKitRuntimeBridge" "$OUT" | grep -q "dylib"; then
