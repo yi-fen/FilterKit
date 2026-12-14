@@ -123,6 +123,8 @@ runs:
           done
           echo "## Frameworks directory"
           ls -la "$APP/Frameworks" 2>/dev/null || echo "(no Frameworks dir)"
+          echo "## Info.plist keys"
+          /usr/libexec/PlistBuddy -c "Print" "$APP/Info.plist" 2>/dev/null || true
           echo "## signature (codesign -dvvv)"
           codesign -dvvv "$BIN" 2>&1 || true
           echo "## embedded entitlements (ldid -e)"
