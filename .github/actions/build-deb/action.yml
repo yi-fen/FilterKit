@@ -97,8 +97,6 @@ runs:
 
     - name: Diagnose deployed main binary (read-only)
       shell: bash
-      env:
-        JAILBREAK_TARGET: ${{ inputs.jailbreak-target }}
       run: |
         set -euo pipefail
         APP="$FILTERKIT_APP_PATH"
