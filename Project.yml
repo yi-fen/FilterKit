@@ -47,6 +47,7 @@ targets:
       - path: App
     dependencies:
       - target: FilterKitCore
+        embed: false
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: cn.yfen.filterkit
