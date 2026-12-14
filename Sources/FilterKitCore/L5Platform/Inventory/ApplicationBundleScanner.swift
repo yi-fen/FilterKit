@@ -3,8 +3,12 @@ import Foundation
 /// Scans only the known bundle roots and one/two directory levels. It does not crawl
 /// app resources or data containers, avoiding expensive full-filesystem traversal.
 public struct ApplicationBundleScanner: Sendable {
-    public let fileManager: FileManager
-    public init(fileManager: FileManager = .default) { self.fileManager = fileManager }
+    private let fm: SendableFileManager
+    public var fileManager: FileManager { fm.fileManager }
+
+    public init(fileManager: FileManager = .default) {
+        self.fm = SendableFileManager(fileManager)
+    }
 
     public func scan(searchRoots: [ApplicationSearchRoot])
         -> (applications: [DiscoveredApplication], warnings: [String], complete: Bool) {
