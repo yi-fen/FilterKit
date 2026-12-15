@@ -1,4 +1,4 @@
-name: FilterKit 0.0.5 DEB Build
+name: FilterKit 0.0.5-fix2 DEB Build
 
 on:
   workflow_dispatch:

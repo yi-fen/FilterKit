@@ -21,7 +21,9 @@ public enum FilterPlistRuntimeError: Error, Equatable, LocalizedError {
 /// Applies the two existing switches to substrate/ElleKit filter plists.
 /// It never kills processes: changed filters take effect when the target APP is launched again.
 public struct FilterPlistRuntimeController: Sendable {
-    private let fileManager: FileManager
+    private let fm: SendableFileManager
+    private let fileMutations: JailbreakFileMutationExecutor
+    public var fileManager: FileManager { fm.fileManager }
     private let disabledSuffix = ".filterkit-disabled"
     private let originalSuffix = ".filterkit-original"
     private let metadataSuffix = ".filterkit-original-meta"
@@ -31,7 +33,10 @@ public struct FilterPlistRuntimeController: Sendable {
         let packageVersion: String?
     }
 
-    public init(fileManager: FileManager = .default) { self.fileManager = fileManager }
+    public init(fileManager: FileManager = .default) {
+        self.fm = SendableFileManager(fileManager)
+        self.fileMutations = JailbreakFileMutationExecutor(fileManager: fileManager)
+    }
 
     public func setPluginEnabled(_ enabled: Bool, plugin: Plugin) throws {
         let paths = uniquePaths(plugin.originalFilterFiles)
@@ -57,12 +62,14 @@ public struct FilterPlistRuntimeController: Sendable {
         var completed: [(URL, URL)] = []
         do {
             for (source, destination) in moves {
-                try fileManager.moveItem(at: source, to: destination)
+                try fileMutations.moveItem(at: source, to: destination, allowPrivilegedFallback: isInjectionDirectory(source.deletingLastPathComponent()))
                 completed.append((source, destination))
             }
         } catch {
             for (source, destination) in completed.reversed() {
-                if fileManager.fileExists(atPath: destination.path) { try? fileManager.moveItem(at: destination, to: source) }
+                if fileManager.fileExists(atPath: destination.path) {
+                    try? fileMutations.moveItem(at: destination, to: source, allowPrivilegedFallback: isInjectionDirectory(source.deletingLastPathComponent()))
+                }
             }
             throw FilterPlistRuntimeError.fileOperation(error.localizedDescription)
         }
@@ -75,8 +82,8 @@ public struct FilterPlistRuntimeController: Sendable {
         let controlMap = Dictionary(controls.filter { $0.pluginID == plugin.id }.map {
             ($0.bundleIdentifier.lowercased(), $0.isEnabled)
         }, uniquingKeysWith: { _, latest in latest })
-        var plannedWrites: [(URL, Data, Data)] = []
-        var newBackups: [(URL, URL, URL, URL, Data)] = []
+        var plannedWrites: [(target: URL, data: Data, baseline: Data, reference: URL)] = []
+        var newBackups: [(destination: URL, metadata: URL, baseline: Data, reference: URL)] = []
         for path in paths {
             let activeURL = URL(fileURLWithPath: path)
             let disabledURL = URL(fileURLWithPath: path + disabledSuffix)
@@ -111,30 +118,28 @@ public struct FilterPlistRuntimeController: Sendable {
             filter["Bundles"] = effective
             root["Filter"] = filter
             let output = try PropertyListSerialization.data(fromPropertyList: root, format: .xml, options: 0)
-            plannedWrites.append((targetURL, output, baseline))
+            plannedWrites.append((targetURL, output, baseline, sourceURL))
             if !fileManager.fileExists(atPath: originalURL.path) && sourceURL == targetURL {
                 // Preserve the exact vendor-supplied bytes for relation projection and restoration.
-                let temporaryBackup = URL(fileURLWithPath: originalURL.path + ".pending")
-                let temporaryMetadata = URL(fileURLWithPath: metadataURL.path + ".pending")
-                newBackups.append((temporaryBackup, originalURL, temporaryMetadata, metadataURL, baseline))
+                newBackups.append((originalURL, metadataURL, baseline, targetURL))
             }
         }
         do {
-            for (temporary, destination, temporaryMetadata, metadataURL, baseline) in newBackups {
-                try baseline.write(to: temporary, options: .atomic)
-                try fileManager.moveItem(at: temporary, to: destination)
+            for backup in newBackups {
+                try fileMutations.write(backup.baseline, to: backup.destination, preserving: backup.reference, allowPrivilegedFallback: isInjectionDirectory(backup.destination.deletingLastPathComponent()))
                 let metadata = BackupMetadata(packageIdentifier: plugin.packageIdentifier, packageVersion: plugin.packageVersion)
-                try JSONEncoder().encode(metadata).write(to: temporaryMetadata, options: .atomic)
-                try fileManager.moveItem(at: temporaryMetadata, to: metadataURL)
+                try fileMutations.write(try JSONEncoder().encode(metadata), to: backup.metadata, preserving: backup.reference, allowPrivilegedFallback: isInjectionDirectory(backup.metadata.deletingLastPathComponent()))
             }
-            for (url, data, _) in plannedWrites { try data.write(to: url, options: .atomic) }
+            for write in plannedWrites {
+                try fileMutations.write(write.data, to: write.target, preserving: write.reference, allowPrivilegedFallback: isInjectionDirectory(write.target.deletingLastPathComponent()))
+            }
         } catch {
-            for (url, _, baseline) in plannedWrites { try? baseline.write(to: url, options: .atomic) }
-            for (temporary, destination, temporaryMetadata, metadataURL, _) in newBackups {
-                if fileManager.fileExists(atPath: temporary.path) { try? fileManager.removeItem(at: temporary) }
-                if fileManager.fileExists(atPath: destination.path) { try? fileManager.removeItem(at: destination) }
-                if fileManager.fileExists(atPath: temporaryMetadata.path) { try? fileManager.removeItem(at: temporaryMetadata) }
-                if fileManager.fileExists(atPath: metadataURL.path) { try? fileManager.removeItem(at: metadataURL) }
+            for write in plannedWrites {
+                try? fileMutations.write(write.baseline, to: write.target, preserving: write.reference, allowPrivilegedFallback: isInjectionDirectory(write.target.deletingLastPathComponent()))
+            }
+            for backup in newBackups {
+                if fileManager.fileExists(atPath: backup.destination.path) { try? fileMutations.removeItem(at: backup.destination, allowPrivilegedFallback: isInjectionDirectory(backup.destination.deletingLastPathComponent())) }
+                if fileManager.fileExists(atPath: backup.metadata.path) { try? fileMutations.removeItem(at: backup.metadata, allowPrivilegedFallback: isInjectionDirectory(backup.metadata.deletingLastPathComponent())) }
             }
             throw FilterPlistRuntimeError.fileOperation(error.localizedDescription)
         }
@@ -147,10 +152,10 @@ public struct FilterPlistRuntimeController: Sendable {
             let active = URL(fileURLWithPath: path)
             let disabled = URL(fileURLWithPath: path + disabledSuffix)
             let destination = fileManager.fileExists(atPath: disabled.path) ? disabled : active
-            try Data(contentsOf: original).write(to: destination, options: .atomic)
-            try fileManager.removeItem(at: original)
+            try fileMutations.write(try Data(contentsOf: original), to: destination, preserving: destination, allowPrivilegedFallback: isInjectionDirectory(destination.deletingLastPathComponent()))
+            try fileMutations.removeItem(at: original, allowPrivilegedFallback: isInjectionDirectory(original.deletingLastPathComponent()))
             let metadata = URL(fileURLWithPath: path + metadataSuffix)
-            if fileManager.fileExists(atPath: metadata.path) { try fileManager.removeItem(at: metadata) }
+            if fileManager.fileExists(atPath: metadata.path) { try fileMutations.removeItem(at: metadata, allowPrivilegedFallback: isInjectionDirectory(metadata.deletingLastPathComponent())) }
         }
     }
 
@@ -164,6 +169,19 @@ public struct FilterPlistRuntimeController: Sendable {
         guard uncovered.isEmpty else {
             throw FilterPlistRuntimeError.fileOperation("以下注入 dylib 没有同名 Filter Plist，无法保证整包开关完整生效：\(uncovered.map(\.fileName).joined(separator: ", "))")
         }
+    }
+
+    private func isInjectionDirectory(_ directory: URL) -> Bool {
+        let path = directory.resolvingSymlinksInPath().standardizedFileURL.path
+        let isKnownInjectionRoot = path.hasSuffix("/usr/lib/TweakInject")
+            || path.hasSuffix("/Library/MobileSubstrate/DynamicLibraries")
+        guard isKnownInjectionRoot else { return false }
+        let jailbreakRoot = RuntimeJailbreakPathProviders.rootHideJBRoot()
+            ?? RuntimeJailbreakPathProviders.librootJBRoot()
+            ?? RuntimeJailbreakPathProviders.executableAdjacentJBRoot()
+            ?? "/var/jb"
+        let normalizedRoot = URL(fileURLWithPath: jailbreakRoot).resolvingSymlinksInPath().standardizedFileURL.path
+        return path.hasPrefix(normalizedRoot + "/")
     }
 
     private func uniquePaths(_ paths: [String]) -> [String] { Array(Set(paths)).sorted() }

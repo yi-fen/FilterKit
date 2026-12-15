@@ -268,8 +268,6 @@ struct ApplicationDetailScreen: View {
                         HStack {
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(plugin.name)
-                                Text("插件全局状态：\(plugin.isGloballyEnabled ? "允许运行" : "已停用")")
-                                    .font(.caption).foregroundStyle(.secondary)
                             }
                             Spacer()
                             Toggle("此 APP 中允许运行", isOn: Binding(
@@ -277,8 +275,10 @@ struct ApplicationDetailScreen: View {
                                 set: { value in Task { await store.setRelationEnabled(value, plugin: plugin, application: current) } }
                             )).labelsHidden()
                         }
-                        let origins = (try? OriginalFilterRelationParser.relationsBestEffort(for: plugin).filter { $0.bundleIdentifier == current.bundleIdentifier }.map(\.origin)) ?? []
-                        Text(origins.map { $0 == .originalPlist ? "原始 Plist" : "扩展关联" }.joined(separator: " · ")).font(.caption2).foregroundStyle(.secondary)
+                        Text("仅控制该插件在当前 APP 中是否注入，不改变插件页面的全局运行开关。")
+                            .font(.caption2).foregroundStyle(.secondary)
+                        let origins = OriginalFilterRelationParser.relationsBestEffort(for: plugin).filter { $0.bundleIdentifier.caseInsensitiveCompare(current.bundleIdentifier) == .orderedSame }.map(\.origin)
+                        Text(origins.map { $0 == .originalPlist ? "原始 Plist 关联" : "扩展关联" }.joined(separator: " · ")).font(.caption2).foregroundStyle(.secondary)
                     }
                 }
             }
@@ -488,7 +488,7 @@ private struct AddSourceSheet: View {
 }
 
 private enum ApplicationIconProvider {
-    private static let cache = NSCache<NSString, UIImage>()
+    nonisolated(unsafe) private static let cache = NSCache<NSString, UIImage>()
 
     static func icon(bundleIdentifier: String, scale: CGFloat) -> UIImage? {
         let key = "\(bundleIdentifier.lowercased())|\(Int(scale * 100))" as NSString

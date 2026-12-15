@@ -6,7 +6,7 @@ FilterKit 3.0 is being rebuilt on a six-layer architecture. This build adds read
 
 - Marketing version: `3.0`
 - Build: `0.0.5`
-- Revision: `0.0.5`
+- Revision: `0.0.5-fix2`
 
 ## Product pages
 
@@ -57,6 +57,18 @@ See `Documentation/0.0.4-F0-真实APP与插件库存发现.md` for the source au
 
 ## GitHub DEB build (F1)
 
-Use Actions → **FilterKit 0.0.5 DEB Build** → Run workflow. Select `rootless`, `roothide`, or `both`; each target is built with its matching Theos distribution and uploaded as a separate artifact. See `Documentation/0.0.4-F1-GitHub在线DEB构建.md`.
+Use Actions → **FilterKit 0.0.5-fix2 DEB Build** → Run workflow. Select `rootless`, `roothide`, or `both`; each target is built with its matching Theos distribution and uploaded as a separate artifact. See `Documentation/0.0.4-F1-GitHub在线DEB构建.md`.
 
 See `Documentation/0.0.5-自动库存扫描-APP图标-双开关真实执行.md` for implementation details and device-verification limits.
+
+
+## 0.0.5-fix2 permission and switch correction
+
+- The Application detail switch is explicitly APP × plugin scoped; the plugin-global status row is removed from the Application detail UI.
+- APP-level control only changes the current APP Bundle ID in the effective `Filter.Bundles`; it does not move the Plist or change the Plugins-page global switch.
+- Plugin-global control still moves/restores the whole plugin Filter Plist.
+- Protected injection-directory writes use a verified persona-99 root child process, require actual uid/gid 0, preserve file ownership/mode, and fail closed if root execution is unavailable.
+- Rootless and RootHide entitlements now include `com.apple.private.persona-mgmt`; the signing script verifies it.
+- Debian package version is `0.0.5+fix2` so it upgrades the previous `0.0.5` package.
+
+See `Documentation/0.0.5-fix2-应用级开关与受保护Plist权限修复.md`. Real-device Rootless/RootHide privilege and injection behavior still require device verification.

@@ -25,7 +25,7 @@ done < <(find "$APP_PATH" -type f -print0)
 [[ "$signed" -gt 0 ]] || { echo "No Mach-O binaries found" >&2; exit 3; }
 file "$MAIN_BINARY" | grep -q 'Mach-O' || { echo "Main executable is not Mach-O" >&2; exit 3; }
 ldid -e "$MAIN_BINARY" > "${RUNNER_TEMP:-/tmp}/filterkit-entitlements.plist"
-for entitlement in platform-application com.apple.private.security.no-sandbox; do
+for entitlement in platform-application com.apple.private.security.no-sandbox com.apple.private.persona-mgmt; do
   grep -q "$entitlement" "${RUNNER_TEMP:-/tmp}/filterkit-entitlements.plist" || {
     echo "Missing required entitlement: $entitlement" >&2; exit 4;
   }

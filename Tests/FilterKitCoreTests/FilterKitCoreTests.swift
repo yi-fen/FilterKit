@@ -2,7 +2,17 @@ import XCTest
 @testable import FilterKitCore
 
 final class FilterKitCoreTests: XCTestCase {
-    func testVersionStartsAt005() { XCTAssertEqual(FilterKitVersion.build, "0.0.5"); XCTAssertEqual(FilterKitVersion.revision, "0.0.5") }
+    func testVersionStartsAt005() { XCTAssertEqual(FilterKitVersion.build, "0.0.5"); XCTAssertEqual(FilterKitVersion.revision, "0.0.5-fix2") }
+
+    func testJailbreakFileMutationExecutorWritesOrdinaryWritableFilesWithoutPrivilegeFallback() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let file = root.appendingPathComponent("ordinary.plist")
+        let payload = Data("safe-write".utf8)
+        try JailbreakFileMutationExecutor().write(payload, to: file)
+        XCTAssertEqual(try Data(contentsOf: file), payload)
+    }
 
     func testGlobalPluginSwitchMovesAllFilterPlistsOutOfInjectionDiscoveryAndRestoresThem() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -38,7 +48,16 @@ final class FilterKitCoreTests: XCTestCase {
         let filter = changed["Filter"] as! [String: Any]
         XCTAssertEqual(filter["Bundles"] as? [String], ["com.example.b"])
         XCTAssertTrue(FileManager.default.fileExists(atPath: plist.path + ".filterkit-original"))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: plist.path), "APP-level switch must keep the plugin Filter Plist in the injection directory")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: plist.path + ".filterkit-disabled"), "APP-level switch must not act like the plugin-wide switch")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: plist.path + ".filterkit-original.pending"), "No pending sidecar should be left behind")
         XCTAssertEqual(try OriginalFilterRelationParser.bundleIdentifiers(from: Data(contentsOf: URL(fileURLWithPath: plist.path + ".filterkit-original"))), ["com.example.a", "com.example.b"])
+        try controller.synchronizeRelations(plugin: plugin, controls: [
+            .init(pluginID: plugin.id, bundleIdentifier: "com.example.a", isEnabled: true)
+        ])
+        let reenabled = try PropertyListSerialization.propertyList(from: Data(contentsOf: plist), options: [], format: nil) as! [String: Any]
+        XCTAssertEqual((reenabled["Filter"] as! [String: Any])["Bundles"] as? [String], ["com.example.a", "com.example.b"])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: plist.path + ".filterkit-disabled"), "Re-enabling one APP relation must not move the plugin Plist")
         try controller.restoreOriginalPlists(plugin: plugin)
         XCTAssertEqual(try Data(contentsOf: plist), data)
     }
