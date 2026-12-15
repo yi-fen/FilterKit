@@ -275,7 +275,7 @@ struct ApplicationDetailScreen: View {
                                 set: { value in Task { await store.setRelationEnabled(value, plugin: plugin, application: current) } }
                             )).labelsHidden()
                         }
-                        Text("仅控制该插件在当前 APP 中是否注入，不改变插件页面的全局运行开关。")
+                        Text("仅本APP生效，不改全局开关")
                             .font(.caption2).foregroundStyle(.secondary)
                         let origins = OriginalFilterRelationParser.relationsBestEffort(for: plugin).filter { $0.bundleIdentifier.caseInsensitiveCompare(current.bundleIdentifier) == .orderedSame }.map(\.origin)
                         Text(origins.map { $0 == .originalPlist ? "原始 Plist 关联" : "扩展关联" }.joined(separator: " · ")).font(.caption2).foregroundStyle(.secondary)
