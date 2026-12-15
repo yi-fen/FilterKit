@@ -168,3 +168,4 @@ public struct FilterPlistRuntimeController: Sendable {
     }
 
     private func uniquePaths(_ paths: [String]) -> [String] { Array(Set(paths)).sorted() }
+}
