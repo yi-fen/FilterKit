@@ -277,7 +277,7 @@ struct ApplicationDetailScreen: View {
                                 set: { value in Task { await store.setRelationEnabled(value, plugin: plugin, application: current) } }
                             )).labelsHidden()
                         }
-                        let origins = (try? OriginalFilterRelationParser.relationsBestEffort(for: plugin).filter { $0.bundleIdentifier == current.bundleIdentifier }.map(\.origin)) ?? []
+                        let origins = OriginalFilterRelationParser.relationsBestEffort(for: plugin).filter { $0.bundleIdentifier == current.bundleIdentifier }.map(\.origin)
                         Text(origins.map { $0 == .originalPlist ? "原始 Plist" : "扩展关联" }.joined(separator: " · ")).font(.caption2).foregroundStyle(.secondary)
                     }
                 }
@@ -488,7 +488,7 @@ private struct AddSourceSheet: View {
 }
 
 private enum ApplicationIconProvider {
-    private static let cache = NSCache<NSString, UIImage>()
+    nonisolated(unsafe) private static let cache = NSCache<NSString, UIImage>()
 
     static func icon(bundleIdentifier: String, scale: CGFloat) -> UIImage? {
         let key = "\(bundleIdentifier.lowercased())|\(Int(scale * 100))" as NSString
