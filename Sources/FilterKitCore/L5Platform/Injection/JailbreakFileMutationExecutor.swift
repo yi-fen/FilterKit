@@ -14,10 +14,11 @@ private func fk_posix_spawnattr_set_persona_gid_np(_ attr: UnsafeMutablePointer<
 /// Direct writes are preferred when permitted. Otherwise, iOS persona 99 is used
 /// and the child identity is verified as uid/gid 0 before any privileged command.
 public struct JailbreakFileMutationExecutor: Sendable {
-    private let fileManager: FileManager
+    private let fm: SendableFileManager
+    public var fileManager: FileManager { fm.fileManager }
     private static let personaOverride: UInt32 = 1
 
-    public init(fileManager: FileManager = .default) { self.fileManager = fileManager }
+    public init(fileManager: FileManager = .default) { self.fm = SendableFileManager(fileManager) }
 
     public func moveItem(at source: URL, to destination: URL, allowPrivilegedFallback: Bool = false) throws {
         if !allowPrivilegedFallback || canMutateDirectly {
