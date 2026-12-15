@@ -14,11 +14,10 @@ private func fk_posix_spawnattr_set_persona_gid_np(_ attr: UnsafeMutablePointer<
 /// Direct writes are preferred when permitted. Otherwise, iOS persona 99 is used
 /// and the child identity is verified as uid/gid 0 before any privileged command.
 public struct JailbreakFileMutationExecutor: Sendable {
-    private let fm: SendableFileManager
-    public var fileManager: FileManager { fm.fileManager }
+    private let fileManager: FileManager
     private static let personaOverride: UInt32 = 1
 
-    public init(fileManager: FileManager = .default) { self.fm = SendableFileManager(fileManager) }
+    public init(fileManager: FileManager = .default) { self.fileManager = fileManager }
 
     public func moveItem(at source: URL, to destination: URL, allowPrivilegedFallback: Bool = false) throws {
         if !allowPrivilegedFallback || canMutateDirectly {
@@ -29,7 +28,21 @@ public struct JailbreakFileMutationExecutor: Sendable {
               (try? fileManager.destinationOfSymbolicLink(atPath: destination.path)) == nil else {
             throw JailbreakFileMutationError.commandFailed("拒绝通过特权操作移动符号链接")
         }
-        try runRootFileCommand("mv", arguments: ["-f", source.path, destination.path])
+        guard fileManager.fileExists(atPath: source.path) else {
+            throw JailbreakFileMutationError.commandFailed("移动源文件不存在：\(source.path)")
+        }
+        guard !fileManager.fileExists(atPath: destination.path) else {
+            throw JailbreakFileMutationError.commandFailed("移动目标已存在，拒绝覆盖：\(destination.path)")
+        }
+        // The active and disabled names must be siblings. This avoids a cross-volume
+        // copy path and keeps the loader-visible state transition a single rename.
+        guard source.deletingLastPathComponent().standardizedFileURL == destination.deletingLastPathComponent().standardizedFileURL else {
+            throw JailbreakFileMutationError.commandFailed("插件 Plist 启停只允许在同一注入目录内改名")
+        }
+        try runRootFileCommand("mv", arguments: [source.path, destination.path])
+        guard !fileManager.fileExists(atPath: source.path), fileManager.fileExists(atPath: destination.path) else {
+            throw JailbreakFileMutationError.commandFailed("root mv 返回成功，但文件状态未完成切换；源：\(source.path)，目标：\(destination.path)")
+        }
     }
 
     public func removeItem(at url: URL, allowPrivilegedFallback: Bool = false) throws {
@@ -83,8 +96,11 @@ public struct JailbreakFileMutationExecutor: Sendable {
             throw JailbreakFileMutationError.privilegeUnavailable("找不到系统文件操作命令：\(command)")
         }
         try verifyRootIdentity()
-        let status = try spawn(executable, arguments: arguments)
-        guard status == 0 else { throw JailbreakFileMutationError.commandFailed("root \(command) 执行失败，退出码 \(status)") }
+        let result = try spawn(executable, arguments: arguments)
+        guard result.status == 0 else {
+            let detail = result.stderr.isEmpty ? "无 stderr 输出" : result.stderr
+            throw JailbreakFileMutationError.commandFailed("root \(command) 执行失败，退出码 \(result.status)；命令：\(executable) \(arguments.joined(separator: " "))；错误：\(detail)")
+        }
         #else
         throw JailbreakFileMutationError.privilegeUnavailable("当前平台不支持 iOS persona 99 执行")
         #endif
@@ -154,7 +170,7 @@ public struct JailbreakFileMutationExecutor: Sendable {
         return String(data: output, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     }
 
-    private func spawn(_ executable: String, arguments: [String]) throws -> Int32 {
+    private func spawn(_ executable: String, arguments: [String]) throws -> (status: Int32, stderr: String) {
         var attributes: posix_spawnattr_t?
         guard posix_spawnattr_init(&attributes) == 0 else { throw JailbreakFileMutationError.privilegeUnavailable("posix_spawnattr_init 失败") }
         defer { posix_spawnattr_destroy(&attributes) }
@@ -162,20 +178,43 @@ public struct JailbreakFileMutationExecutor: Sendable {
         let u = fk_posix_spawnattr_set_persona_uid_np(&attributes, 0)
         let g = fk_posix_spawnattr_set_persona_gid_np(&attributes, 0)
         guard p == 0, u == 0, g == 0 else { throw JailbreakFileMutationError.privilegeUnavailable("persona 99 API 不可用（\(p), \(u), \(g)）") }
+
+        var pipeFD: [Int32] = [0, 0]
+        guard pipe(&pipeFD) == 0 else { throw JailbreakFileMutationError.commandFailed("创建命令错误输出管道失败：\(errno)") }
+        var writeDescriptorOpen = true
+        defer { close(pipeFD[0]); if writeDescriptorOpen { close(pipeFD[1]) } }
+        var actions: posix_spawn_file_actions_t?
+        guard posix_spawn_file_actions_init(&actions) == 0 else { throw JailbreakFileMutationError.commandFailed("初始化命令输出重定向失败") }
+        defer { posix_spawn_file_actions_destroy(&actions) }
+        posix_spawn_file_actions_adddup2(&actions, pipeFD[1], STDERR_FILENO)
+        posix_spawn_file_actions_addclose(&actions, pipeFD[0])
+        posix_spawn_file_actions_addclose(&actions, pipeFD[1])
+
         let argvStrings = [executable] + arguments
         var argv = argvStrings.map { strdup($0) } + [nil]
         defer { for item in argv { if let item { free(item) } } }
-        var environment = [strdup("PATH=/usr/bin:/bin:/usr/sbin:/sbin"), strdup("DISABLE_TWEAKS=1"), nil]
+        var environment = [strdup("PATH=/usr/bin:/bin:/usr/sbin:/sbin"), strdup("DISABLE_TWEAKS=1"), strdup("TMPDIR=/tmp"), nil]
         defer { for item in environment { if let item { free(item) } } }
         var pid: pid_t = 0
         let result = executable.withCString { path in
             argv.withUnsafeMutableBufferPointer { argvBuffer in
                 environment.withUnsafeMutableBufferPointer { envBuffer in
-                    posix_spawn(&pid, path, nil, &attributes, argvBuffer.baseAddress!, envBuffer.baseAddress!)
+                    posix_spawn(&pid, path, &actions, &attributes, argvBuffer.baseAddress!, envBuffer.baseAddress!)
                 }
             }
         }
         guard result == 0 else { throw JailbreakFileMutationError.commandFailed("posix_spawn \(commandName(executable)) 失败：\(result)") }
+        close(pipeFD[1]); writeDescriptorOpen = false
+
+        var output = Data()
+        var bytes = [UInt8](repeating: 0, count: 512)
+        while true {
+            let count = bytes.withUnsafeMutableBytes { buffer in read(pipeFD[0], buffer.baseAddress, buffer.count) }
+            if count > 0 { output.append(contentsOf: bytes.prefix(count)); continue }
+            if count == 0 { break }
+            if errno == EINTR { continue }
+            throw JailbreakFileMutationError.commandFailed("读取命令错误输出失败：\(errno)")
+        }
         var waitStatus: Int32 = 0
         while true {
             let waited = waitpid(pid, &waitStatus, 0)
@@ -184,7 +223,9 @@ public struct JailbreakFileMutationExecutor: Sendable {
             throw JailbreakFileMutationError.commandFailed("waitpid 失败：\(errno)")
         }
         guard (waitStatus & 0x7f) == 0 else { throw JailbreakFileMutationError.commandFailed("文件操作进程被信号终止") }
-        return (waitStatus >> 8) & 0xff
+        let status = (waitStatus >> 8) & 0xff
+        let stderr = String(data: output, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return (status, stderr)
     }
     #endif
 
@@ -199,7 +240,10 @@ public struct JailbreakFileMutationExecutor: Sendable {
         case "chown": systemCandidates = ["/usr/sbin/chown", "/usr/bin/chown", "/bin/chown"]
         default: systemCandidates = ["/bin/" + command, "/usr/bin/" + command]
         }
-        return rootCandidates + systemCandidates
+        // Prefer Apple's base-system utilities: Procursus binaries under jbroot may
+        // have dynamic-library/rpath assumptions that are not present in the app's
+        // sanitized DISABLE_TWEAKS child environment. Keep jbroot tools as fallback.
+        return systemCandidates + rootCandidates
     }
 
     private var canMutateDirectly: Bool {
