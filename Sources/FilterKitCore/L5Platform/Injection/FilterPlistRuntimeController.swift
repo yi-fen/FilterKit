@@ -21,7 +21,8 @@ public enum FilterPlistRuntimeError: Error, Equatable, LocalizedError {
 /// Applies the two existing switches to substrate/ElleKit filter plists.
 /// It never kills processes: changed filters take effect when the target APP is launched again.
 public struct FilterPlistRuntimeController: Sendable {
-    private let fileManager: FileManager
+    private let fm: SendableFileManager
+    public var fileManager: FileManager { fm.fileManager }
     private let disabledSuffix = ".filterkit-disabled"
     private let originalSuffix = ".filterkit-original"
     private let metadataSuffix = ".filterkit-original-meta"
@@ -31,7 +32,7 @@ public struct FilterPlistRuntimeController: Sendable {
         let packageVersion: String?
     }
 
-    public init(fileManager: FileManager = .default) { self.fileManager = fileManager }
+    public init(fileManager: FileManager = .default) { self.fm = SendableFileManager(fileManager) }
 
     public func setPluginEnabled(_ enabled: Bool, plugin: Plugin) throws {
         let paths = uniquePaths(plugin.originalFilterFiles)
@@ -167,4 +168,3 @@ public struct FilterPlistRuntimeController: Sendable {
     }
 
     private func uniquePaths(_ paths: [String]) -> [String] { Array(Set(paths)).sorted() }
-}
